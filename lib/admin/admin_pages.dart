@@ -1,6 +1,10 @@
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../models/menu_item.dart';
+import '../models/pos_models.dart';
 
 const _blue = Color(0xFF4E83B5);
 const _paleBlue = Color(0xFFEAF3FC);
@@ -8,62 +12,51 @@ const _ink = Color(0xFF263445);
 const _muted = Color(0xFF758395);
 const _line = Color(0xFFE2E8EF);
 
-class AdminShiftSummary {
-  const AdminShiftSummary({
-    required this.cashier,
-    required this.openingCash,
-    required this.cashAdded,
-    required this.expectedCash,
-    required this.physicalCash,
-    required this.difference,
-  });
-
-  final String cashier;
-  final int openingCash;
-  final int cashAdded;
-  final int expectedCash;
-  final int physicalCash;
-  final int difference;
-}
-
 class AdminPages extends StatefulWidget {
   const AdminPages({
     required this.adminName,
-    required this.revenue,
-    required this.transactionCount,
-    required this.cashTotal,
-    required this.qrisTotal,
-    required this.shifts,
+    required this.report,
+    required this.reportLoading,
+    required this.selectedDate,
+    required this.selectedCashierId,
     required this.menus,
     required this.cashiers,
     required this.formatCurrency,
     required this.onLogout,
+    required this.onLoadReport,
     required this.onSaveMenu,
     required this.onToggleMenu,
+    required this.onUploadMenuImage,
     required this.onRegisterCashier,
     required this.onToggleCashier,
     required this.onResetPassword,
+    required this.onUpdateUsername,
     required this.onViewTransactions,
     required this.onExport,
     super.key,
   });
 
   final String adminName;
-  final int revenue;
-  final int transactionCount;
-  final int cashTotal;
-  final int qrisTotal;
-  final List<AdminShiftSummary> shifts;
+  final AdminReportData report;
+  final bool reportLoading;
+  final DateTime selectedDate;
+  final String? selectedCashierId;
   final List<MenuItem> menus;
-  final List<Map<String, String>> cashiers;
+  final List<StaffProfile> cashiers;
   final String Function(int value) formatCurrency;
-  final VoidCallback onLogout;
-  final void Function(int? index, MenuItem menu) onSaveMenu;
-  final ValueChanged<int> onToggleMenu;
-  final void Function(String name, String username, String password)
+  final Future<void> Function() onLogout;
+  final Future<void> Function(DateTime date, String? cashierId) onLoadReport;
+  final Future<bool> Function(MenuItem menu) onSaveMenu;
+  final Future<void> Function(MenuItem menu) onToggleMenu;
+  final Future<String?> Function(Uint8List bytes, String fileName)
+  onUploadMenuImage;
+  final Future<bool> Function(String name, String username, String password)
   onRegisterCashier;
-  final ValueChanged<Map<String, String>> onToggleCashier;
-  final ValueChanged<String> onResetPassword;
+  final Future<void> Function(StaffProfile cashier) onToggleCashier;
+  final Future<bool> Function(StaffProfile cashier, String newPassword)
+  onResetPassword;
+  final Future<bool> Function(StaffProfile cashier, String newUsername)
+  onUpdateUsername;
   final VoidCallback onViewTransactions;
   final VoidCallback onExport;
 
@@ -74,19 +67,77 @@ class AdminPages extends StatefulWidget {
 class _AdminPagesState extends State<AdminPages> {
   int selectedPage = 0;
   final dateController = TextEditingController();
+  late String? _cashierFilterId;
+  bool _loggingOut = false;
 
   @override
   void initState() {
     super.initState();
-    final now = DateTime.now();
-    dateController.text =
-        '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}';
+    _cashierFilterId = widget.selectedCashierId;
+    dateController.text = _formatDate(widget.selectedDate);
+  }
+
+  @override
+  void didUpdateWidget(covariant AdminPages oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedDate != widget.selectedDate) {
+      dateController.text = _formatDate(widget.selectedDate);
+    }
+    if (oldWidget.selectedCashierId != widget.selectedCashierId) {
+      _cashierFilterId = widget.selectedCashierId;
+    }
   }
 
   @override
   void dispose() {
     dateController.dispose();
     super.dispose();
+  }
+
+  String _formatDate(DateTime date) =>
+      '${date.day.toString().padLeft(2, '0')}/'
+      '${date.month.toString().padLeft(2, '0')}/'
+      '${date.year}';
+
+  DateTime? _parseDate(String text) {
+    final parts = text.trim().split('/');
+    if (parts.length != 3) return null;
+    final day = int.tryParse(parts[0]);
+    final month = int.tryParse(parts[1]);
+    final year = int.tryParse(parts[2]);
+    if (day == null || month == null || year == null) return null;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || year < 2000) {
+      return null;
+    }
+    final parsed = DateTime(year, month, day);
+    if (parsed.day != day || parsed.month != month || parsed.year != year) {
+      return null;
+    }
+    return parsed;
+  }
+
+  Future<void> _pickDate() async {
+    final initial = _parseDate(dateController.text) ?? widget.selectedDate;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+    );
+    if (picked == null) return;
+    dateController.text = _formatDate(picked);
+    await widget.onLoadReport(picked, _cashierFilterId);
+  }
+
+  Future<void> _applyFilter() async {
+    final parsed = _parseDate(dateController.text);
+    if (parsed == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Format tanggal harus dd/mm/yyyy.')),
+      );
+      return;
+    }
+    await widget.onLoadReport(parsed, _cashierFilterId);
   }
 
   @override
@@ -125,7 +176,16 @@ class _AdminPagesState extends State<AdminPages> {
         Text(widget.adminName, style: const TextStyle(color: _muted)),
         const SizedBox(width: 14),
         OutlinedButton.icon(
-          onPressed: widget.onLogout,
+          onPressed: _loggingOut
+              ? null
+              : () async {
+                  setState(() => _loggingOut = true);
+                  try {
+                    await widget.onLogout();
+                  } finally {
+                    if (mounted) setState(() => _loggingOut = false);
+                  }
+                },
           icon: const Icon(Icons.logout, size: 16),
           label: const Text('Logout'),
         ),
@@ -157,13 +217,16 @@ class _AdminPagesState extends State<AdminPages> {
         children: [
           Icon(icon, size: 18, color: selectedPage == index ? _blue : _muted),
           const SizedBox(width: 9),
-          Text(
-            label,
-            style: TextStyle(
-              color: selectedPage == index ? _blue : _ink,
-              fontWeight: selectedPage == index
-                  ? FontWeight.w700
-                  : FontWeight.w500,
+          Expanded(
+            child: Text(
+              label,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: selectedPage == index ? _blue : _ink,
+                fontWeight: selectedPage == index
+                    ? FontWeight.w700
+                    : FontWeight.w500,
+              ),
             ),
           ),
         ],
@@ -177,101 +240,182 @@ class _AdminPagesState extends State<AdminPages> {
     _ => _cashierManagement(),
   };
 
-  Widget _reports() => Padding(
-    padding: const EdgeInsets.all(18),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _labeledField(
-                'Tanggal',
-                dateController,
-                hint: 'dd/mm/yyyy',
-              ),
-            ),
-            const SizedBox(width: 12),
-            const Expanded(child: _CashierFilter()),
-            const SizedBox(width: 12),
-            FilledButton(
-              onPressed: () => setState(() {}),
-              child: const Text('Tampilkan'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        Row(
-          children: [
-            Expanded(
-              child: _metric('Omzet', widget.formatCurrency(widget.revenue)),
-            ),
-            const SizedBox(width: 10),
-            Expanded(child: _metric('Transaksi', '${widget.transactionCount}')),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _metric('Cash', widget.formatCurrency(widget.cashTotal)),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _metric('QRIS', widget.formatCurrency(widget.qrisTotal)),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        const Text(
-          'Rekap shift',
-          style: TextStyle(fontWeight: FontWeight.w800),
-        ),
-        const SizedBox(height: 8),
-        _tableHeader(const [
-          'Kasir',
-          'Modal awal',
-          'Tambah cash',
-          'Cash seharusnya',
-          'Uang fisik',
-          'Selisih',
-        ]),
-        Expanded(
-          child: ListView(
+  Widget _reports() {
+    final activeCashierValue =
+        widget.cashiers.any((c) => c.id == _cashierFilterId)
+        ? _cashierFilterId
+        : null;
+    return Padding(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              for (final shift in widget.shifts)
-                _tableRow([
-                  shift.cashier,
-                  widget.formatCurrency(shift.openingCash),
-                  widget.formatCurrency(shift.cashAdded),
-                  widget.formatCurrency(shift.expectedCash),
-                  widget.formatCurrency(shift.physicalCash),
-                  widget.formatCurrency(shift.difference),
-                ]),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Tanggal',
+                      style: TextStyle(fontSize: 12, color: _muted),
+                    ),
+                    const SizedBox(height: 5),
+                    TextField(
+                      controller: dateController,
+                      decoration: InputDecoration(
+                        hintText: 'dd/mm/yyyy',
+                        suffixIcon: IconButton(
+                          tooltip: 'Pilih tanggal',
+                          onPressed: widget.reportLoading ? null : _pickDate,
+                          icon: const Icon(Icons.calendar_today_outlined, size: 18),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: DropdownButtonFormField<String?>(
+                  initialValue: activeCashierValue,
+                  decoration: const InputDecoration(labelText: 'Kasir'),
+                  items: [
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('Semua kasir'),
+                    ),
+                    for (final cashier in widget.cashiers)
+                      DropdownMenuItem<String?>(
+                        value: cashier.id,
+                        child: Text(cashier.name),
+                      ),
+                  ],
+                  onChanged: (value) =>
+                      setState(() => _cashierFilterId = value),
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                height: 48,
+                child: FilledButton(
+                  onPressed: widget.reportLoading ? null : _applyFilter,
+                  child: widget.reportLoading
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text('Tampilkan'),
+                ),
+              ),
             ],
           ),
-        ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 9,
-          children: [
-            OutlinedButton.icon(
-              onPressed: widget.onViewTransactions,
-              icon: const Icon(Icons.receipt_long_outlined),
-              label: const Text('Lihat transaksi'),
-            ),
-            OutlinedButton.icon(
-              onPressed: widget.onExport,
-              icon: const Icon(Icons.download_outlined),
-              label: const Text('Ekspor'),
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: _metric(
+                  'Omzet',
+                  widget.formatCurrency(widget.report.revenue),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _metric(
+                  'Transaksi',
+                  '${widget.report.transactionCount}',
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _metric(
+                  'Cash',
+                  widget.formatCurrency(widget.report.cashTotal),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _metric(
+                  'QRIS',
+                  widget.formatCurrency(widget.report.qrisTotal),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            'Rekap shift',
+            style: TextStyle(fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 8),
+          _tableHeader(const [
+            'Kasir',
+            'Modal awal',
+            'Tambah cash',
+            'Cash seharusnya',
+            'Uang fisik',
+            'Selisih',
+          ]),
+          Expanded(
+            child: widget.report.shifts.isEmpty
+                ? const Center(
+                    child: Text(
+                      'Belum ada data shift pada filter ini.',
+                      style: TextStyle(color: _muted),
+                    ),
+                  )
+                : ListView(
+                    children: [
+                      for (final shift in widget.report.shifts)
+                        _tableRow([
+                          shift.status == 'open'
+                              ? '${shift.cashier} (Open)'
+                              : shift.cashier,
+                          widget.formatCurrency(shift.openingCash),
+                          widget.formatCurrency(shift.cashAdded),
+                          widget.formatCurrency(shift.expectedCash),
+                          shift.physicalCash == null
+                              ? '—'
+                              : widget.formatCurrency(shift.physicalCash!),
+                          shift.difference == null
+                              ? '—'
+                              : widget.formatCurrency(shift.difference!),
+                        ]),
+                    ],
+                  ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 9,
+            children: [
+              OutlinedButton.icon(
+                onPressed: widget.onViewTransactions,
+                icon: const Icon(Icons.receipt_long_outlined),
+                label: const Text('Lihat transaksi'),
+              ),
+              OutlinedButton.icon(
+                onPressed: widget.onExport,
+                icon: const Icon(Icons.download_outlined),
+                label: const Text('Ekspor'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _menuManagement() => _MenuManagement(
     menus: widget.menus,
     formatCurrency: widget.formatCurrency,
     onSave: widget.onSaveMenu,
     onToggle: widget.onToggleMenu,
+    onUploadImage: widget.onUploadMenuImage,
   );
 
   Widget _cashierManagement() => _CashierManagement(
@@ -279,26 +423,7 @@ class _AdminPagesState extends State<AdminPages> {
     onRegister: widget.onRegisterCashier,
     onToggle: widget.onToggleCashier,
     onResetPassword: widget.onResetPassword,
-  );
-
-  Widget _labeledField(
-    String label,
-    TextEditingController controller, {
-    String? hint,
-    bool obscure = false,
-    bool number = false,
-  }) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(label, style: const TextStyle(fontSize: 12, color: _muted)),
-      const SizedBox(height: 5),
-      TextField(
-        controller: controller,
-        obscureText: obscure,
-        keyboardType: number ? TextInputType.number : TextInputType.text,
-        decoration: InputDecoration(hintText: hint),
-      ),
-    ],
+    onUpdateUsername: widget.onUpdateUsername,
   );
 
   Widget _metric(String label, String value) => Container(
@@ -356,39 +481,21 @@ class _AdminPagesState extends State<AdminPages> {
   );
 }
 
-class _CashierFilter extends StatefulWidget {
-  const _CashierFilter();
-  @override
-  State<_CashierFilter> createState() => _CashierFilterState();
-}
-
-class _CashierFilterState extends State<_CashierFilter> {
-  String selected = 'Semua kasir';
-  @override
-  Widget build(BuildContext context) => DropdownButtonFormField<String>(
-    initialValue: selected,
-    decoration: const InputDecoration(labelText: 'Kasir'),
-    items: const [
-      DropdownMenuItem(value: 'Semua kasir', child: Text('Semua kasir')),
-      DropdownMenuItem(value: 'Kasir 1', child: Text('Kasir 1')),
-      DropdownMenuItem(value: 'Kasir 2', child: Text('Kasir 2')),
-    ],
-    onChanged: (value) => setState(() => selected = value ?? selected),
-  );
-}
-
 class _MenuManagement extends StatefulWidget {
   const _MenuManagement({
     required this.menus,
     required this.formatCurrency,
     required this.onSave,
     required this.onToggle,
+    required this.onUploadImage,
   });
 
   final List<MenuItem> menus;
   final String Function(int value) formatCurrency;
-  final void Function(int? index, MenuItem menu) onSave;
-  final ValueChanged<int> onToggle;
+  final Future<bool> Function(MenuItem menu) onSave;
+  final Future<void> Function(MenuItem menu) onToggle;
+  final Future<String?> Function(Uint8List bytes, String fileName)
+  onUploadImage;
 
   @override
   State<_MenuManagement> createState() => _MenuManagementState();
@@ -399,8 +506,12 @@ class _MenuManagementState extends State<_MenuManagement> {
   final name = TextEditingController();
   final price = TextEditingController();
   final description = TextEditingController();
-  int? editingIndex;
+  final imageUrl = TextEditingController();
+  int? editingId;
+  bool editing = false;
   bool active = true;
+  bool saving = false;
+  bool uploadingImage = false;
 
   @override
   void dispose() {
@@ -408,31 +519,56 @@ class _MenuManagementState extends State<_MenuManagement> {
     name.dispose();
     price.dispose();
     description.dispose();
+    imageUrl.dispose();
     super.dispose();
   }
 
-  void _edit(int index) {
-    final menu = widget.menus[index];
+  void _edit(MenuItem menu) {
     setState(() {
-      editingIndex = index;
+      editing = true;
+      editingId = menu.id;
       name.text = menu.name;
       price.text = menu.price.toString();
       description.text = menu.description;
+      imageUrl.text = menu.imageUrl;
       active = menu.active;
     });
   }
 
   void _clearForm() {
     setState(() {
-      editingIndex = null;
+      editing = false;
+      editingId = null;
       name.clear();
       price.clear();
       description.clear();
+      imageUrl.clear();
       active = true;
     });
   }
 
-  void _save() {
+  Future<void> _pickAndUploadImage() async {
+    setState(() => uploadingImage = true);
+    try {
+      final picked = await FilePicker.pickFile(type: FileType.image);
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      final url = await widget.onUploadImage(bytes, picked.name);
+      if (url != null && mounted) {
+        setState(() => imageUrl.text = url);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal memilih gambar: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => uploadingImage = false);
+    }
+  }
+
+  Future<void> _save() async {
     final menuName = name.text.trim();
     final menuPrice = int.tryParse(price.text.replaceAll('.', ''));
     if (menuName.isEmpty || menuPrice == null || menuPrice < 0) {
@@ -441,16 +577,24 @@ class _MenuManagementState extends State<_MenuManagement> {
       );
       return;
     }
-    widget.onSave(
-      editingIndex,
-      MenuItem(
-        menuName,
-        menuPrice,
-        active: active,
-        description: description.text.trim(),
-      ),
-    );
-    _clearForm();
+    setState(() => saving = true);
+    try {
+      final ok = await widget.onSave(
+        MenuItem(
+          menuName,
+          menuPrice,
+          id: editingId,
+          active: active,
+          description: description.text.trim(),
+          imageUrl: imageUrl.text.trim(),
+        ),
+      );
+      if (ok && mounted) {
+        _clearForm();
+      }
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
   }
 
   @override
@@ -459,9 +603,8 @@ class _MenuManagementState extends State<_MenuManagement> {
     child: LayoutBuilder(
       builder: (context, constraints) {
         final formWidth = constraints.maxWidth < 720 ? 250.0 : 290.0;
-        final visibleMenus = widget.menus.indexed.where(
-          (entry) =>
-              entry.$2.name.toLowerCase().contains(search.text.toLowerCase()),
+        final visibleMenus = widget.menus.where(
+          (menu) => menu.name.toLowerCase().contains(search.text.toLowerCase()),
         );
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -488,8 +631,7 @@ class _MenuManagementState extends State<_MenuManagement> {
                   Expanded(
                     child: ListView(
                       children: [
-                        for (final entry in visibleMenus)
-                          _menuRow(entry.$1, entry.$2),
+                        for (final menu in visibleMenus) _menuRow(menu),
                       ],
                     ),
                   ),
@@ -499,51 +641,100 @@ class _MenuManagementState extends State<_MenuManagement> {
             const SizedBox(width: 18),
             SizedBox(
               width: formWidth,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    editingIndex == null ? 'Tambah menu' : 'Edit menu',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 17,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  _input('Nama menu', name, 'Nama'),
-                  const SizedBox(height: 9),
-                  _input('Harga', price, 'Rp', number: true),
-                  const SizedBox(height: 9),
-                  _input('Deskripsi', description, 'Opsional'),
-                  const SizedBox(height: 9),
-                  DropdownButtonFormField<bool>(
-                    initialValue: active,
-                    decoration: const InputDecoration(labelText: 'Status'),
-                    items: const [
-                      DropdownMenuItem(value: true, child: Text('Aktif')),
-                      DropdownMenuItem(value: false, child: Text('Nonaktif')),
-                    ],
-                    onChanged: (value) =>
-                        setState(() => active = value ?? active),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: _save,
-                      icon: const Icon(Icons.save_outlined),
-                      label: const Text('Simpan'),
-                    ),
-                  ),
-                  if (editingIndex != null)
-                    SizedBox(
-                      width: double.infinity,
-                      child: TextButton(
-                        onPressed: _clearForm,
-                        child: const Text('Batal edit'),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      editing ? 'Edit menu' : 'Tambah menu',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 17,
                       ),
                     ),
-                ],
+                    const SizedBox(height: 10),
+                    _input('Nama menu', name, 'Nama'),
+                    const SizedBox(height: 9),
+                    _input('Harga', price, 'Rp', number: true),
+                    const SizedBox(height: 9),
+                    _input('Deskripsi', description, 'Opsional'),
+                    const SizedBox(height: 9),
+                    const Text(
+                      'Gambar menu',
+                      style: TextStyle(fontSize: 12, color: _muted),
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      children: [
+                        _MenuThumbnail(url: imageUrl.text.trim(), size: 52),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: (saving || uploadingImage)
+                                ? null
+                                : _pickAndUploadImage,
+                            icon: const Icon(
+                              Icons.image_outlined,
+                              size: 17,
+                            ),
+                            label: Text(
+                              uploadingImage
+                                  ? 'Mengunggah...'
+                                  : 'Pilih gambar',
+                            ),
+                          ),
+                        ),
+                        if (imageUrl.text.trim().isNotEmpty)
+                          IconButton(
+                            tooltip: 'Hapus gambar',
+                            onPressed: saving
+                                ? null
+                                : () => setState(() => imageUrl.clear()),
+                            icon: const Icon(Icons.close, size: 18),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 7),
+                    TextField(
+                      controller: imageUrl,
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        hintText: 'URL gambar (opsional)',
+                      ),
+                    ),
+                    const SizedBox(height: 9),
+                    DropdownButtonFormField<bool>(
+                      initialValue: active,
+                      decoration: const InputDecoration(labelText: 'Status'),
+                      items: const [
+                        DropdownMenuItem(value: true, child: Text('Aktif')),
+                        DropdownMenuItem(
+                          value: false,
+                          child: Text('Nonaktif'),
+                        ),
+                      ],
+                      onChanged: (value) =>
+                          setState(() => active = value ?? active),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: (saving || uploadingImage) ? null : _save,
+                        icon: const Icon(Icons.save_outlined),
+                        label: Text(saving ? 'Menyimpan...' : 'Simpan'),
+                      ),
+                    ),
+                    if (editing)
+                      SizedBox(
+                        width: double.infinity,
+                        child: TextButton(
+                          onPressed: saving ? null : _clearForm,
+                          child: const Text('Batal edit'),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
           ],
@@ -552,7 +743,7 @@ class _MenuManagementState extends State<_MenuManagement> {
     ),
   );
 
-  Widget _menuRow(int index, MenuItem menu) => Container(
+  Widget _menuRow(MenuItem menu) => Container(
     padding: const EdgeInsets.symmetric(vertical: 6),
     decoration: const BoxDecoration(
       border: Border(bottom: BorderSide(color: _line)),
@@ -561,7 +752,15 @@ class _MenuManagementState extends State<_MenuManagement> {
       children: [
         Expanded(
           flex: 3,
-          child: Text(menu.name, overflow: TextOverflow.ellipsis),
+          child: Row(
+            children: [
+              _MenuThumbnail(url: menu.imageUrl, size: 34),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(menu.name, overflow: TextOverflow.ellipsis),
+              ),
+            ],
+          ),
         ),
         Expanded(flex: 2, child: Text(widget.formatCurrency(menu.price))),
         Expanded(
@@ -575,12 +774,12 @@ class _MenuManagementState extends State<_MenuManagement> {
         ),
         IconButton(
           tooltip: 'Edit menu',
-          onPressed: () => _edit(index),
+          onPressed: () => _edit(menu),
           icon: const Icon(Icons.edit_outlined, size: 19),
         ),
         IconButton(
           tooltip: menu.active ? 'Nonaktifkan menu' : 'Aktifkan menu',
-          onPressed: () => widget.onToggle(index),
+          onPressed: () => widget.onToggle(menu),
           icon: Icon(
             menu.active
                 ? Icons.pause_circle_outline
@@ -630,18 +829,51 @@ class _MenuManagementState extends State<_MenuManagement> {
   );
 }
 
+class _MenuThumbnail extends StatelessWidget {
+  const _MenuThumbnail({required this.url, required this.size});
+
+  final String url;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+    borderRadius: BorderRadius.circular(6),
+    child: Container(
+      width: size,
+      height: size,
+      color: const Color(0xFFF3F6FA),
+      child: url.isEmpty
+          ? Icon(Icons.fastfood_outlined, size: size * 0.48, color: _muted)
+          : Image.network(
+              url,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => Icon(
+                Icons.broken_image_outlined,
+                size: size * 0.48,
+                color: _muted,
+              ),
+            ),
+    ),
+  );
+}
+
 class _CashierManagement extends StatelessWidget {
   const _CashierManagement({
     required this.cashiers,
     required this.onRegister,
     required this.onToggle,
     required this.onResetPassword,
+    required this.onUpdateUsername,
   });
 
-  final List<Map<String, String>> cashiers;
-  final void Function(String name, String username, String password) onRegister;
-  final ValueChanged<Map<String, String>> onToggle;
-  final ValueChanged<String> onResetPassword;
+  final List<StaffProfile> cashiers;
+  final Future<bool> Function(String name, String username, String password)
+  onRegister;
+  final Future<void> Function(StaffProfile cashier) onToggle;
+  final Future<bool> Function(StaffProfile cashier, String newPassword)
+  onResetPassword;
+  final Future<bool> Function(StaffProfile cashier, String newUsername)
+  onUpdateUsername;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -663,15 +895,22 @@ class _CashierManagement extends StatelessWidget {
                   const SizedBox(height: 14),
                   _header(['Nama', 'Username', 'Status', 'Aksi']),
                   Expanded(
-                    child: ListView(
-                      children: [
-                        for (final cashier in cashiers)
-                          _cashierRow(context, cashier),
-                      ],
-                    ),
+                    child: cashiers.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'Belum ada akun kasir.',
+                              style: TextStyle(color: _muted),
+                            ),
+                          )
+                        : ListView(
+                            children: [
+                              for (final cashier in cashiers)
+                                _cashierRow(context, cashier),
+                            ],
+                          ),
                   ),
                   const Text(
-                    'Kelola: reset password, aktifkan / nonaktifkan',
+                    'Kelola: ubah username, reset password, aktifkan / nonaktifkan',
                     style: TextStyle(fontSize: 12, color: _muted),
                   ),
                 ],
@@ -688,68 +927,257 @@ class _CashierManagement extends StatelessWidget {
     ),
   );
 
-  Widget _cashierRow(BuildContext context, Map<String, String> cashier) =>
-      Container(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: _line)),
+  Widget _cashierRow(BuildContext context, StaffProfile cashier) => Container(
+    padding: const EdgeInsets.symmetric(vertical: 7),
+    decoration: const BoxDecoration(
+      border: Border(bottom: BorderSide(color: _line)),
+    ),
+    child: Row(
+      children: [
+        Expanded(flex: 2, child: Text(cashier.name)),
+        Expanded(child: Text(cashier.username)),
+        Expanded(
+          child: Text(
+            cashier.isActive ? 'Aktif' : 'Nonaktif',
+            style: TextStyle(
+              color: cashier.isActive ? Colors.green.shade700 : _muted,
+            ),
+          ),
         ),
-        child: Row(
-          children: [
-            Expanded(flex: 2, child: Text(cashier['name'] ?? '')),
-            Expanded(child: Text(cashier['username'] ?? '')),
-            Expanded(
-              child: Text(
-                cashier['status'] ?? '',
-                style: TextStyle(
-                  color: cashier['status'] == 'Aktif'
-                      ? Colors.green.shade700
-                      : _muted,
-                ),
-              ),
+        OutlinedButton(
+          onPressed: () => _manage(context, cashier),
+          child: const Text('Kelola'),
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _manage(BuildContext context, StaffProfile cashier) async {
+    var busy = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          backgroundColor: Colors.white,
+          title: Text(cashier.name),
+          content: Text('Username: ${cashier.username}'),
+          actions: [
+            TextButton(
+              onPressed: busy
+                  ? null
+                  : () {
+                      Navigator.pop(dialogContext);
+                      _showUpdateUsernameDialog(context, cashier);
+                    },
+              child: const Text('Ubah username'),
+            ),
+            TextButton(
+              onPressed: busy
+                  ? null
+                  : () {
+                      Navigator.pop(dialogContext);
+                      _showResetPasswordDialog(context, cashier);
+                    },
+              child: const Text('Reset password'),
             ),
             OutlinedButton(
-              onPressed: () => _manage(context, cashier),
-              child: const Text('Kelola'),
+              onPressed: busy
+                  ? null
+                  : () async {
+                      update(() => busy = true);
+                      await onToggle(cashier);
+                      if (dialogContext.mounted) Navigator.pop(dialogContext);
+                    },
+              child: Text(cashier.isActive ? 'Nonaktifkan' : 'Aktifkan'),
+            ),
+            FilledButton(
+              onPressed: busy ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Selesai'),
             ),
           ],
         ),
-      );
-
-  Future<void> _manage(
-    BuildContext context,
-    Map<String, String> cashier,
-  ) async {
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: Colors.white,
-        title: Text(cashier['name'] ?? 'Kasir'),
-        content: Text('Username: ${cashier['username'] ?? ''}'),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(dialogContext);
-              onResetPassword(cashier['username'] ?? '');
-            },
-            child: const Text('Reset password'),
-          ),
-          OutlinedButton(
-            onPressed: () {
-              onToggle(cashier);
-              Navigator.pop(dialogContext);
-            },
-            child: Text(
-              cashier['status'] == 'Aktif' ? 'Nonaktifkan' : 'Aktifkan',
-            ),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Selesai'),
-          ),
-        ],
       ),
     );
+  }
+
+  Future<void> _showUpdateUsernameDialog(
+    BuildContext context,
+    StaffProfile cashier,
+  ) async {
+    final username = TextEditingController(text: cashier.username);
+    var submitting = false;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => PopScope(
+          canPop: !submitting,
+          child: AlertDialog(
+            backgroundColor: Colors.white,
+            title: Text('Ubah username · ${cashier.name}'),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: username,
+                    decoration: const InputDecoration(
+                      labelText: 'Username baru',
+                      hintText: 'contoh: kasir3',
+                    ),
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () => Navigator.pop(dialogContext),
+                child: const Text('Batal'),
+              ),
+              FilledButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final trimmed = username.text.trim().toLowerCase();
+                        if (trimmed.isEmpty ||
+                            !RegExp(r'^[a-z0-9._-]+$').hasMatch(trimmed)) {
+                          update(
+                            () => errorText =
+                                'Username hanya boleh huruf kecil, angka, titik, _, atau -.',
+                          );
+                          return;
+                        }
+                        update(() {
+                          submitting = true;
+                          errorText = null;
+                        });
+                        final ok = await onUpdateUsername(cashier, trimmed);
+                        if (ok && dialogContext.mounted) {
+                          Navigator.pop(dialogContext);
+                        } else if (dialogContext.mounted) {
+                          update(() => submitting = false);
+                        }
+                      },
+                child: Text(submitting ? 'Menyimpan...' : 'Simpan username'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    username.dispose();
+  }
+
+  Future<void> _showResetPasswordDialog(
+    BuildContext context,
+    StaffProfile cashier,
+  ) async {
+    final password = TextEditingController();
+    final confirm = TextEditingController();
+    var submitting = false;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => PopScope(
+          canPop: !submitting,
+          child: AlertDialog(
+            backgroundColor: Colors.white,
+            title: Text('Reset password · ${cashier.username}'),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: password,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password baru',
+                      hintText: 'Minimal 8 karakter',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: confirm,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Ulangi password baru',
+                      hintText: 'Sama seperti di atas',
+                    ),
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () => Navigator.pop(dialogContext),
+                child: const Text('Batal'),
+              ),
+              FilledButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        if (password.text.length < 8) {
+                          update(
+                            () => errorText = 'Password minimal 8 karakter.',
+                          );
+                          return;
+                        }
+                        if (password.text != confirm.text) {
+                          update(
+                            () => errorText = 'Konfirmasi password tidak cocok.',
+                          );
+                          return;
+                        }
+                        update(() {
+                          submitting = true;
+                          errorText = null;
+                        });
+                        final ok = await onResetPassword(
+                          cashier,
+                          password.text,
+                        );
+                        if (ok && dialogContext.mounted) {
+                          Navigator.pop(dialogContext);
+                        } else if (dialogContext.mounted) {
+                          update(() => submitting = false);
+                        }
+                      },
+                child: Text(submitting ? 'Menyimpan...' : 'Simpan password'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    password.dispose();
+    confirm.dispose();
   }
 
   Widget _header(List<String> labels) => Container(
@@ -774,7 +1202,8 @@ class _CashierManagement extends StatelessWidget {
 
 class _RegisterCashier extends StatefulWidget {
   const _RegisterCashier({required this.onRegister});
-  final void Function(String name, String username, String password) onRegister;
+  final Future<bool> Function(String name, String username, String password)
+  onRegister;
   @override
   State<_RegisterCashier> createState() => _RegisterCashierState();
 }
@@ -784,6 +1213,7 @@ class _RegisterCashierState extends State<_RegisterCashier> {
   final username = TextEditingController();
   final password = TextEditingController();
   final confirmPassword = TextEditingController();
+  bool submitting = false;
 
   @override
   void dispose() {
@@ -794,7 +1224,7 @@ class _RegisterCashierState extends State<_RegisterCashier> {
     super.dispose();
   }
 
-  void _register() {
+  Future<void> _register() async {
     if (name.text.trim().isEmpty ||
         username.text.trim().isEmpty ||
         password.text.length < 8 ||
@@ -804,11 +1234,22 @@ class _RegisterCashierState extends State<_RegisterCashier> {
       );
       return;
     }
-    widget.onRegister(name.text.trim(), username.text.trim(), password.text);
-    name.clear();
-    username.clear();
-    password.clear();
-    confirmPassword.clear();
+    setState(() => submitting = true);
+    try {
+      final ok = await widget.onRegister(
+        name.text.trim(),
+        username.text.trim(),
+        password.text,
+      );
+      if (ok && mounted) {
+        name.clear();
+        username.clear();
+        password.clear();
+        confirmPassword.clear();
+      }
+    } finally {
+      if (mounted) setState(() => submitting = false);
+    }
   }
 
   @override
@@ -837,9 +1278,9 @@ class _RegisterCashierState extends State<_RegisterCashier> {
         width: double.infinity,
         height: 44,
         child: FilledButton.icon(
-          onPressed: _register,
+          onPressed: submitting ? null : _register,
           icon: const Icon(Icons.person_add_alt_1, size: 18),
-          label: const Text('Daftarkan'),
+          label: Text(submitting ? 'Mendaftarkan...' : 'Daftarkan'),
         ),
       ),
     ],

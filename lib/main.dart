@@ -1,10 +1,13 @@
 import 'dart:math' as math;
 
-import 'package:pos_kasir_stevanfleming/admin/admin_pages.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:pos_kasir_stevanfleming/admin/admin_pages.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'models/menu_item.dart';
+import 'models/pos_models.dart';
+import 'services/pos_supabase_service.dart';
 
 const supabaseUrl = String.fromEnvironment(
   'SUPABASE_URL',
@@ -13,6 +16,8 @@ const supabaseUrl = String.fromEnvironment(
 const supabasePublishableKey = String.fromEnvironment(
   'SUPABASE_PUBLISHABLE_KEY',
 );
+
+bool get isSupabaseConfigured => supabasePublishableKey.isNotEmpty;
 
 String get supabaseProjectUrl {
   final uri = Uri.parse(supabaseUrl);
@@ -28,7 +33,7 @@ String get supabaseProjectUrl {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (supabasePublishableKey.isNotEmpty) {
+  if (isSupabaseConfigured) {
     await Supabase.initialize(
       url: supabaseProjectUrl,
       publishableKey: supabasePublishableKey,
@@ -70,8 +75,9 @@ class PosKasirApp extends StatelessWidget {
     theme: ThemeData(
       useMaterial3: true,
       scaffoldBackgroundColor: Colors.white,
-      colorScheme: ColorScheme.fromSeed(seedColor: blue)
-          .copyWith(primary: blueDark, surface: Colors.white),
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: blue,
+      ).copyWith(primary: blueDark, surface: Colors.white),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: const Color(0xFFF8FAFC),
@@ -97,93 +103,11 @@ class PosKasirApp extends StatelessWidget {
   );
 }
 
-class OrderLine {
-  OrderLine(this.menu, this.qty, {this.note = '', this.type = 'dine_in'});
-  final MenuItem menu;
-  int qty;
-  String note;
-  String type;
-}
-
-class Sale {
-  Sale(
-    this.number,
-    this.customer,
-    this.total,
-    this.method, {
-    required this.requestId,
-    required this.items,
-    required this.cashReceived,
-    this.voided = false,
-  });
-  final int number;
-  final String customer;
-  final int total;
-  final String method;
-  final String requestId;
-  final List<SaleItem> items;
-  final int cashReceived;
-  bool voided;
-}
-
-class SaleItem {
-  const SaleItem({
-    required this.name,
-    required this.unitPrice,
-    required this.quantity,
-    required this.note,
-    required this.type,
-  });
-
-  final String name;
-  final int unitPrice;
-  final int quantity;
-  final String note;
-  final String type;
-}
-
-class CashAdjustment {
-  const CashAdjustment({
-    required this.amount,
-    required this.reason,
-    required this.createdAt,
-  });
-
-  final int amount;
-  final String reason;
-  final DateTime createdAt;
-}
-
-class ShiftRecord {
-  ShiftRecord({
-    required this.cashier,
-    required this.openingCash,
-    required this.physicalCash,
-    required this.cashAdded,
-    required this.cashAdjustments,
-    required this.sales,
-    required this.closedAt,
-  });
-
-  final String cashier;
-  final int openingCash;
-  final int physicalCash;
-  final int cashAdded;
-  final List<CashAdjustment> cashAdjustments;
-  final List<Sale> sales;
-  final DateTime closedAt;
-  int get cashSales => sales
-      .where((sale) => !sale.voided && sale.method == 'cash')
-      .fold(0, (sum, sale) => sum + sale.total);
-  int get qrisSales => sales
-      .where((sale) => !sale.voided && sale.method == 'qris')
-      .fold(0, (sum, sale) => sum + sale.total);
-}
-
 enum PosPage {
   login,
   openShift,
   dashboard,
+  kasirMenus,
   history,
   detail,
   success,
@@ -199,20 +123,49 @@ class PosShell extends StatefulWidget {
 }
 
 class _PosShellState extends State<PosShell> {
+  late final PosSupabaseService _service = PosSupabaseService(
+    configured: isSupabaseConfigured,
+  );
+
   PosPage page = PosPage.login;
+  bool checkingSession = false;
+  bool isLoggingIn = false;
+  bool isOpeningShift = false;
   bool isAdmin = false;
-  String staffName = 'Kasir 1';
+
+  StaffProfile? currentProfile;
+  int? currentShiftId;
+  String staffName = '';
   String customer = '';
+  int? selectedCustomerId;
   String paymentMethod = 'cash';
-  String selectedType = 'dine_in';
   String? pendingRequestId;
   int queue = 1;
   int cashReceived = 0;
   int openingCash = 0;
-  int cashAdded = 0;
   int selectedSale = 0;
   String menuSearch = '';
+  String kasirMenuSearch = '';
   String saleFilter = '';
+  int? togglingMenuId;
+
+  DateTime get _nowWib => DateTime.now().toUtc().add(const Duration(hours: 7));
+  late DateTime adminSelectedDate = DateTime(
+    _nowWib.year,
+    _nowWib.month,
+    _nowWib.day,
+  );
+  String? adminSelectedCashierId;
+  bool adminReportLoading = false;
+  AdminReportData adminReport = const AdminReportData(
+    revenue: 0,
+    transactionCount: 0,
+    cashTotal: 0,
+    qrisTotal: 0,
+    shifts: [],
+    transactions: [],
+  );
+
   final username = TextEditingController();
   final password = TextEditingController();
   final openingController = TextEditingController();
@@ -222,27 +175,19 @@ class _PosShellState extends State<PosShell> {
   final cashAdjustmentReasonController = TextEditingController();
   final customerController = TextEditingController();
   final noteController = TextEditingController();
-  final menus = <MenuItem>[
-    MenuItem('Nasi Goreng', 25000),
-    MenuItem('Mie Goreng', 22000),
-    MenuItem('Ayam Geprek', 28000),
-    MenuItem('Es Teh Manis', 7000),
-    MenuItem('Kopi Susu', 18000),
-    MenuItem('Air Mineral', 6000),
-  ];
+
+  final menus = <MenuItem>[];
   final order = <OrderLine>[];
   final sales = <Sale>[];
-  final closedShifts = <ShiftRecord>[];
   final cashAdjustments = <CashAdjustment>[];
-  final customers = <String>['Andi Dermawan', 'Budi Santoso'];
-  final cashiers = <Map<String, String>>[
-    {'name': 'Kasir 1', 'username': 'kasir1', 'status': 'Aktif'},
-    {'name': 'Kasir 2', 'username': 'kasir2', 'status': 'Aktif'},
-  ];
+  final customers = <CustomerItem>[];
+  final cashiers = <StaffProfile>[];
 
   int get total =>
       order.fold(0, (sum, line) => sum + line.menu.price * line.qty);
   int get itemCount => order.fold(0, (sum, line) => sum + line.qty);
+  int get cashAdded =>
+      cashAdjustments.fold(0, (sum, item) => sum + item.amount);
   int get cashSales => sales
       .where((sale) => !sale.voided && sale.method == 'cash')
       .fold(0, (sum, sale) => sum + sale.total);
@@ -250,20 +195,22 @@ class _PosShellState extends State<PosShell> {
       .where((sale) => !sale.voided && sale.method == 'qris')
       .fold(0, (sum, sale) => sum + sale.total);
   int get cashExpected => openingCash + cashSales + cashAdded;
-  Iterable<Sale> get allSales => [
-    ...closedShifts.expand((shift) => shift.sales),
-    ...sales,
-  ];
-  int get allCashSales => allSales
-      .where((sale) => !sale.voided && sale.method == 'cash')
-      .fold(0, (sum, sale) => sum + sale.total);
-  int get allQrisSales => allSales
-      .where((sale) => !sale.voided && sale.method == 'qris')
-      .fold(0, (sum, sale) => sum + sale.total);
+
   String money(int value) =>
       'Rp ${value.toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => '.')}';
-  String get today =>
-      '${DateTime.now().day.toString().padLeft(2, '0')}/${DateTime.now().month.toString().padLeft(2, '0')}/${DateTime.now().year}';
+  String get today {
+    final wib = _nowWib;
+    return '${wib.day.toString().padLeft(2, '0')}/${wib.month.toString().padLeft(2, '0')}/${wib.year}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (isSupabaseConfigured) {
+      checkingSession = true;
+      _restoreSession();
+    }
+  }
 
   @override
   void dispose() {
@@ -279,8 +226,177 @@ class _PosShellState extends State<PosShell> {
     super.dispose();
   }
 
+  Future<void> _restoreSession() async {
+    try {
+      final profile = await _service.restoreSession();
+      if (!mounted) return;
+      if (profile != null) {
+        await _enterForProfile(profile);
+      }
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => checkingSession = false);
+    }
+  }
+
+  Future<void> _loginSubmit() async {
+    if (isLoggingIn) return;
+    setState(() => isLoggingIn = true);
+    try {
+      final profile = await _service.signIn(
+        username: username.text,
+        password: password.text,
+      );
+      if (!mounted) return;
+      password.clear();
+      await _enterForProfile(profile);
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => isLoggingIn = false);
+    }
+  }
+
+  Future<void> _enterForProfile(StaffProfile profile) async {
+    currentProfile = profile;
+    isAdmin = profile.role == 'admin';
+    staffName = profile.name;
+
+    if (isAdmin) {
+      await _loadAdminInitialData();
+      if (!mounted) return;
+      setState(() => page = PosPage.admin);
+      return;
+    }
+
+    final results = await Future.wait([
+      _service.fetchMenus(),
+      _service.fetchCustomers(),
+      _service.fetchOpenShift(profile.id),
+    ]);
+
+    if (!mounted) return;
+    final loadedMenus = results[0] as List<MenuItem>;
+    final loadedCustomers = results[1] as List<CustomerItem>;
+    final openShift = results[2] as OpenShiftState?;
+
+    setState(() {
+      menus
+        ..clear()
+        ..addAll(loadedMenus);
+      customers
+        ..clear()
+        ..addAll(loadedCustomers);
+      order.clear();
+      pendingRequestId = null;
+      customer = '';
+      selectedCustomerId = null;
+
+      if (openShift != null) {
+        _applyOpenShift(openShift);
+        page = PosPage.dashboard;
+      } else {
+        _clearShiftState();
+        openingController.clear();
+        page = PosPage.openShift;
+      }
+    });
+  }
+
+  void _applyOpenShift(OpenShiftState openShift) {
+    currentShiftId = openShift.shift.id;
+    openingCash = openShift.shift.openingCash;
+    queue = openShift.shift.lastQueue + 1;
+    sales
+      ..clear()
+      ..addAll(openShift.sales);
+    cashAdjustments
+      ..clear()
+      ..addAll(openShift.adjustments);
+  }
+
+  void _clearShiftState() {
+    currentShiftId = null;
+    openingCash = 0;
+    queue = 1;
+    sales.clear();
+    cashAdjustments.clear();
+    order.clear();
+    pendingRequestId = null;
+    customer = '';
+    selectedCustomerId = null;
+  }
+
+  Future<void> _logout() async {
+    await _service.signOut();
+    if (!mounted) return;
+    setState(() {
+      currentProfile = null;
+      isAdmin = false;
+      staffName = '';
+      password.clear();
+      _clearShiftState();
+      page = PosPage.login;
+    });
+  }
+
+  Future<void> _loadAdminInitialData() async {
+    setState(() => adminReportLoading = true);
+    try {
+      final results = await Future.wait([
+        _service.fetchMenus(),
+        _service.fetchCashiers(),
+        _service.fetchAdminReport(
+          date: adminSelectedDate,
+          cashierId: adminSelectedCashierId,
+        ),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        menus
+          ..clear()
+          ..addAll(results[0] as List<MenuItem>);
+        cashiers
+          ..clear()
+          ..addAll(results[1] as List<StaffProfile>);
+        adminReport = results[2] as AdminReportData;
+      });
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => adminReportLoading = false);
+    }
+  }
+
+  Future<void> _loadAdminReport(DateTime date, String? cashierId) async {
+    setState(() {
+      adminSelectedDate = date;
+      adminSelectedCashierId = cashierId;
+      adminReportLoading = true;
+    });
+    try {
+      final report = await _service.fetchAdminReport(
+        date: date,
+        cashierId: cashierId,
+      );
+      if (!mounted) return;
+      setState(() => adminReport = report);
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => adminReportLoading = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (checkingSession) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
     switch (page) {
       case PosPage.login:
         return _login();
@@ -288,8 +404,10 @@ class _PosShellState extends State<PosShell> {
         return _openShift();
       case PosPage.dashboard:
         return _workspace(body: _dashboard(), active: 0);
+      case PosPage.kasirMenus:
+        return _workspace(body: _kasirMenuStatus(), active: 1);
       case PosPage.history:
-        return _workspace(body: _history(), active: 1);
+        return _workspace(body: _history(), active: 2);
       case PosPage.detail:
         return _detail();
       case PosPage.success:
@@ -305,42 +423,53 @@ class _PosShellState extends State<PosShell> {
 
   Widget _login() => Scaffold(
     body: Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 410),
-        child: Container(
-          margin: const EdgeInsets.all(24),
-          padding: const EdgeInsets.all(24),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            border: Border.all(color: line),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.storefront_rounded, color: blueDark),
-                  SizedBox(width: 9),
-                  Text(
-                    'Masuk ke POS Kasir',
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 22),
-              _field('Username', username, hint: 'username'),
-              const SizedBox(height: 13),
-              _field('Password', password, hint: '••••••••', obscure: true),
-              const SizedBox(height: 20),
-              _primaryButton('Login', Icons.login_rounded, () {
-                setState(() {
-                  isAdmin = username.text.trim().toLowerCase() == 'admin';
-                  staffName = isAdmin ? 'Nama Admin' : 'Kasir 1';
-                  page = isAdmin ? PosPage.admin : PosPage.openShift;
-                });
-              }),
-            ],
+      child: SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 410),
+          child: Container(
+            margin: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              border: Border.all(color: line),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.storefront_rounded, color: blueDark),
+                    SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        'Masuk ke POS Kasir',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 22),
+                _field('Username', username, hint: 'username'),
+                const SizedBox(height: 13),
+                _field(
+                  'Password',
+                  password,
+                  hint: '••••••••',
+                  obscure: true,
+                  onSubmitted: (_) => _loginSubmit(),
+                ),
+                const SizedBox(height: 20),
+                _primaryButton(
+                  isLoggingIn ? 'Memproses...' : 'Login',
+                  Icons.login_rounded,
+                  isLoggingIn ? null : _loginSubmit,
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -358,9 +487,9 @@ class _PosShellState extends State<PosShell> {
             style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 6),
-          const Text(
-            'Masukkan modal awal uang tunai di laci.',
-            style: TextStyle(color: muted),
+          Text(
+            'Kasir: $staffName. Masukkan modal awal uang tunai di laci.',
+            style: const TextStyle(color: muted),
           ),
           const SizedBox(height: 20),
           _field(
@@ -373,22 +502,13 @@ class _PosShellState extends State<PosShell> {
           Row(
             children: [
               OutlinedButton(
-                onPressed: () => setState(() => page = PosPage.login),
+                onPressed: isOpeningShift ? null : _logout,
                 child: const Text('Logout'),
               ),
               const Spacer(),
               FilledButton(
-                onPressed: () {
-                  openingCash =
-                      int.tryParse(
-                        openingController.text.replaceAll('.', ''),
-                      ) ??
-                      0;
-                  cashAdded = 0;
-                  cashAdjustments.clear();
-                  setState(() => page = PosPage.dashboard);
-                },
-                child: const Text('Buka shift'),
+                onPressed: isOpeningShift ? null : _submitOpenShift,
+                child: Text(isOpeningShift ? 'Membuka...' : 'Buka shift'),
               ),
             ],
           ),
@@ -396,6 +516,29 @@ class _PosShellState extends State<PosShell> {
       ),
     ),
   );
+
+  Future<void> _submitOpenShift() async {
+    final raw = openingController.text.replaceAll('.', '').trim();
+    final modalAwal = raw.isEmpty ? 0 : int.tryParse(raw);
+    if (modalAwal == null || modalAwal < 0) {
+      _message('Masukkan nominal modal awal yang valid.');
+      return;
+    }
+
+    setState(() => isOpeningShift = true);
+    try {
+      final openShift = await _service.openShift(modalAwal);
+      if (!mounted) return;
+      setState(() {
+        _applyOpenShift(openShift);
+        page = PosPage.dashboard;
+      });
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => isOpeningShift = false);
+    }
+  }
 
   Widget _workspace({required Widget body, required int active}) => Scaffold(
     body: SafeArea(
@@ -465,9 +608,16 @@ class _PosShellState extends State<PosShell> {
           () => setState(() => page = PosPage.dashboard),
         ),
         _navButton(
+          'Menu',
+          Icons.restaurant_menu_outlined,
+          1,
+          active,
+          () => setState(() => page = PosPage.kasirMenus),
+        ),
+        _navButton(
           'Hasil transaksi',
           Icons.receipt_long_outlined,
-          1,
+          2,
           active,
           () => setState(() => page = PosPage.history),
         ),
@@ -569,53 +719,198 @@ class _PosShellState extends State<PosShell> {
           ),
           const SizedBox(height: 12),
           Expanded(
-            child: GridView.builder(
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: compact ? 3 : 3,
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-                childAspectRatio: compact ? 1.75 : 2.15,
-              ),
-              itemCount: activeMenus.length,
-              itemBuilder: (context, index) {
-                final menu = activeMenus[index];
-                return OutlinedButton(
-                  style: OutlinedButton.styleFrom(
-                    alignment: Alignment.centerLeft,
-                    padding: const EdgeInsets.all(12),
-                    side: const BorderSide(color: line),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
+            child: activeMenus.isEmpty
+                ? const Center(
+                    child: Text(
+                      'Tidak ada menu aktif.',
+                      style: TextStyle(color: muted),
                     ),
-                  ),
-                  onPressed: () => _editMenuItem(menu),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        menu.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: ink,
-                          fontWeight: FontWeight.w700,
+                  )
+                : GridView.builder(
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 10,
+                      childAspectRatio: compact ? 1.75 : 2.15,
+                    ),
+                    itemCount: activeMenus.length,
+                    itemBuilder: (context, index) {
+                      final menu = activeMenus[index];
+                      return OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          alignment: Alignment.centerLeft,
+                          padding: const EdgeInsets.all(12),
+                          side: const BorderSide(color: line),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        money(menu.price),
-                        style: const TextStyle(color: blueDark, fontSize: 12),
-                      ),
-                    ],
+                        onPressed: () => _editMenuItem(menu),
+                        child: Row(
+                          children: [
+                            if (menu.imageUrl.isNotEmpty) ...[
+                              _menuImage(menu.imageUrl, size: 42),
+                              const SizedBox(width: 10),
+                            ],
+                            Expanded(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    menu.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: ink,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    money(menu.price),
+                                    style: const TextStyle(
+                                      color: blueDark,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
-                );
-              },
-            ),
           ),
         ],
       ),
     );
+  }
+
+  Widget _menuImage(String url, {required double size}) => ClipRRect(
+    borderRadius: BorderRadius.circular(6),
+    child: Container(
+      width: size,
+      height: size,
+      color: const Color(0xFFF3F6FA),
+      child: url.isEmpty
+          ? Icon(Icons.fastfood_outlined, size: size * 0.48, color: muted)
+          : Image.network(
+              url,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => Icon(
+                Icons.broken_image_outlined,
+                size: size * 0.48,
+                color: muted,
+              ),
+            ),
+    ),
+  );
+
+  Widget _kasirMenuStatus() {
+    final visible = menus
+        .where(
+          (menu) =>
+              menu.name.toLowerCase().contains(kasirMenuSearch.toLowerCase()),
+        )
+        .toList();
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Status ketersediaan menu',
+            style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Nonaktifkan menu bila stok habis agar tidak bisa dipesan di halaman Transaksi.',
+            style: TextStyle(color: muted, fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 46,
+            child: TextField(
+              onChanged: (value) => setState(() => kasirMenuSearch = value),
+              decoration: const InputDecoration(
+                prefixIcon: Icon(Icons.search),
+                hintText: 'Cari menu',
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: visible.isEmpty
+                ? const Center(
+                    child: Text(
+                      'Tidak ada menu.',
+                      style: TextStyle(color: muted),
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: visible.length,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
+                    itemBuilder: (context, index) {
+                      final menu = visible[index];
+                      final isBusy = togglingMenuId == menu.id;
+                      return ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: _menuImage(menu.imageUrl, size: 42),
+                        title: Text(
+                          menu.name,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: menu.active ? ink : muted,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${money(menu.price)}  ·  ${menu.active ? 'Tersedia' : 'Habis / Nonaktif'}',
+                          style: TextStyle(
+                            color: menu.active
+                                ? Colors.green.shade700
+                                : muted,
+                            fontSize: 12,
+                          ),
+                        ),
+                        trailing: Switch(
+                          value: menu.active,
+                          onChanged: (menu.id == null || isBusy)
+                              ? null
+                              : (_) => _toggleKasirMenu(menu),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _toggleKasirMenu(MenuItem menu) async {
+    if (menu.id == null) return;
+    setState(() => togglingMenuId = menu.id);
+    try {
+      final updated = await _service.toggleMenuActive(menu);
+      if (!mounted) return;
+      setState(() {
+        final idx = menus.indexWhere((m) => m.id == updated.id);
+        if (idx >= 0) {
+          menus[idx] = updated;
+        }
+      });
+      _message(
+        updated.active
+            ? '${updated.name} diaktifkan.'
+            : '${updated.name} dinonaktifkan (stok habis).',
+      );
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => togglingMenuId = null);
+    }
   }
 
   Widget _orderPanel(bool compact) => Container(
@@ -825,11 +1120,14 @@ class _PosShellState extends State<PosShell> {
               onPressed: () {
                 setState(() {
                   pendingRequestId = null;
+                  final trimmedNote = noteController.text.trim();
                   final existing = order
                       .where(
                         (line) =>
-                            line.menu == menu &&
-                            line.note == noteController.text.trim() &&
+                            (line.menu.id != null
+                                ? line.menu.id == menu.id
+                                : line.menu == menu) &&
+                            line.note == trimmedNote &&
                             line.type == type,
                       )
                       .firstOrNull;
@@ -838,7 +1136,7 @@ class _PosShellState extends State<PosShell> {
                       OrderLine(
                         menu,
                         qty,
-                        note: noteController.text.trim(),
+                        note: trimmedNote,
                         type: type,
                       ),
                     );
@@ -939,13 +1237,14 @@ class _PosShellState extends State<PosShell> {
 
   Future<void> _chooseCustomer() async {
     customerController.clear();
+    var saving = false;
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, update) {
           final matches = customers
               .where(
-                (name) => name.toLowerCase().contains(
+                (item) => item.name.toLowerCase().contains(
                   customerController.text.toLowerCase(),
                 ),
               )
@@ -971,13 +1270,18 @@ class _PosShellState extends State<PosShell> {
                     height: 150,
                     child: ListView(
                       children: [
-                        for (final name in matches)
+                        for (final item in matches)
                           ListTile(
-                            title: Text(name),
-                            onTap: () {
-                              setState(() => customer = name);
-                              Navigator.pop(dialogContext);
-                            },
+                            title: Text(item.name),
+                            onTap: saving
+                                ? null
+                                : () {
+                                    setState(() {
+                                      customer = item.name;
+                                      selectedCustomerId = item.id;
+                                    });
+                                    Navigator.pop(dialogContext);
+                                  },
                           ),
                       ],
                     ),
@@ -986,22 +1290,46 @@ class _PosShellState extends State<PosShell> {
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
-                        onPressed: () {
-                          final name = _titleCase(
-                            customerController.text.trim(),
-                          );
-                          if (!customers.any(
-                            (entry) =>
-                                entry.toLowerCase() == name.toLowerCase(),
-                          )) {
-                            customers.add(name);
-                          }
-                          setState(() => customer = name);
-                          Navigator.pop(dialogContext);
-                        },
+                        onPressed: saving
+                            ? null
+                            : () async {
+                                final formattedName = _titleCase(
+                                  customerController.text.trim(),
+                                );
+                                update(() => saving = true);
+                                try {
+                                  final saved = await _service
+                                      .createOrGetCustomer(formattedName);
+                                  if (!mounted) return;
+                                  setState(() {
+                                    if (!customers.any(
+                                      (c) => c.id == saved.id,
+                                    )) {
+                                      customers.add(saved);
+                                      customers.sort(
+                                        (a, b) => a.name.toLowerCase().compareTo(
+                                          b.name.toLowerCase(),
+                                        ),
+                                      );
+                                    }
+                                    customer = saved.name;
+                                    selectedCustomerId = saved.id;
+                                  });
+                                  if (dialogContext.mounted) {
+                                    Navigator.pop(dialogContext);
+                                  }
+                                } on PosServiceException catch (e) {
+                                  if (mounted) _message(e.message);
+                                  if (dialogContext.mounted) {
+                                    update(() => saving = false);
+                                  }
+                                }
+                              },
                         icon: const Icon(Icons.add),
                         label: Text(
-                          'Tambah “${customerController.text.trim()}”',
+                          saving
+                              ? 'Menyimpan...'
+                              : 'Tambah “${customerController.text.trim()}”',
                         ),
                       ),
                     ),
@@ -1010,14 +1338,19 @@ class _PosShellState extends State<PosShell> {
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
+                onPressed: saving ? null : () => Navigator.pop(dialogContext),
                 child: const Text('Tutup'),
               ),
               FilledButton.tonal(
-                onPressed: () {
-                  setState(() => customer = '');
-                  Navigator.pop(dialogContext);
-                },
+                onPressed: saving
+                    ? null
+                    : () {
+                        setState(() {
+                          customer = '';
+                          selectedCustomerId = null;
+                        });
+                        Navigator.pop(dialogContext);
+                      },
                 child: const Text('Tanpa nama'),
               ),
             ],
@@ -1037,208 +1370,241 @@ class _PosShellState extends State<PosShell> {
       .join(' ');
 
   Future<void> _paymentDialog() async {
+    if (currentShiftId == null) {
+      _message('Shift belum dibuka.');
+      return;
+    }
+
     paymentMethod = 'cash';
     cashController.clear();
     cashReceived = 0;
+    var isPaying = false;
+
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, update) {
-          final change =
-              (int.tryParse(cashController.text.replaceAll('.', '')) ?? 0) -
-              total;
-          return AlertDialog(
-            backgroundColor: Colors.white,
-            title: const Text('Pembayaran'),
-            content: SizedBox(
-              width: 400,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _summaryRow(
-                    'Customer',
-                    customer.isEmpty ? 'Tanpa nama' : customer,
-                  ),
-                  for (final entry in order)
+          final rawCash = cashController.text.replaceAll('.', '').trim();
+          final parsedCash = rawCash.isEmpty ? 0 : (int.tryParse(rawCash) ?? -1);
+          final change = parsedCash - total;
+          final invalidCash = paymentMethod == 'cash' && change < 0;
+
+          Future<void> confirmPay() async {
+            if (isPaying || invalidCash) return;
+            update(() => isPaying = true);
+            try {
+              final requestId = pendingRequestId ??= _newRequestId();
+              int? customerId = selectedCustomerId;
+              var customerName = customer.trim();
+              if (customerId == null && customerName.isNotEmpty) {
+                final created = await _service.createOrGetCustomer(customerName);
+                customerId = created.id;
+                customerName = created.name;
+              }
+
+              final paidAmount = paymentMethod == 'cash' ? parsedCash : total;
+              final savedSale = await _service.submitTransaction(
+                requestId: requestId,
+                shiftId: currentShiftId!,
+                customerId: customerId,
+                customerName: customerName,
+                method: paymentMethod,
+                cashReceived: paidAmount,
+                items: List<OrderLine>.unmodifiable(order),
+              );
+
+              if (!mounted) return;
+              setState(() {
+                final existingIndex = sales.indexWhere(
+                  (s) =>
+                      (savedSale.id != null && s.id == savedSale.id) ||
+                      s.requestId == savedSale.requestId,
+                );
+                if (existingIndex >= 0) {
+                  sales[existingIndex] = savedSale;
+                } else {
+                  sales.add(savedSale);
+                }
+                cashReceived = savedSale.cashReceived;
+                queue = math.max(queue, savedSale.number) + 1;
+                order.clear();
+                pendingRequestId = null;
+                page = PosPage.success;
+              });
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
+            } on PosServiceException catch (e) {
+              if (mounted) _message(e.message);
+              if (dialogContext.mounted) update(() => isPaying = false);
+            }
+          }
+
+          return PopScope(
+            canPop: !isPaying,
+            child: AlertDialog(
+              backgroundColor: Colors.white,
+              title: const Text('Pembayaran'),
+              content: SizedBox(
+                width: 400,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     _summaryRow(
-                      '${entry.menu.name} × ${entry.qty}',
-                      money(entry.menu.price * entry.qty),
+                      'Customer',
+                      customer.isEmpty ? 'Tanpa nama' : customer,
                     ),
-                  const Divider(),
-                  _summaryRow('Total', money(total), bold: true),
-                  const SizedBox(height: 12),
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(
-                        value: 'cash',
-                        label: Text('Cash'),
-                        icon: Icon(Icons.payments_outlined),
+                    for (final entry in order)
+                      _summaryRow(
+                        '${entry.menu.name} × ${entry.qty}',
+                        money(entry.menu.price * entry.qty),
                       ),
-                      ButtonSegment(
-                        value: 'qris',
-                        label: Text('QRIS'),
-                        icon: Icon(Icons.qr_code_2),
-                      ),
-                    ],
-                    selected: {paymentMethod},
-                    onSelectionChanged: (value) =>
-                        update(() => paymentMethod = value.first),
-                  ),
-                  if (paymentMethod == 'cash') ...[
+                    const Divider(),
+                    _summaryRow('Total', money(total), bold: true),
                     const SizedBox(height: 12),
-                    _field(
-                      'Jumlah cash',
-                      cashController,
-                      hint: 'Rp',
-                      number: true,
-                      onChanged: (_) => update(() {}),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(
+                          value: 'cash',
+                          label: Text('Cash'),
+                          icon: Icon(Icons.payments_outlined),
+                        ),
+                        ButtonSegment(
+                          value: 'qris',
+                          label: Text('QRIS'),
+                          icon: Icon(Icons.qr_code_2),
+                        ),
+                      ],
+                      selected: {paymentMethod},
+                      onSelectionChanged: isPaying
+                          ? null
+                          : (value) =>
+                              update(() => paymentMethod = value.first),
                     ),
-                    const SizedBox(height: 8),
-                    _summaryRow(
-                      'Kembalian',
-                      money(change > 0 ? change : 0),
-                      bold: true,
-                    ),
-                    if (change < 0 && cashController.text.isNotEmpty)
-                      const Text(
-                        'Uang diterima kurang dari total.',
-                        style: TextStyle(color: Colors.red, fontSize: 12),
+                    if (paymentMethod == 'cash') ...[
+                      const SizedBox(height: 12),
+                      _field(
+                        'Jumlah cash',
+                        cashController,
+                        hint: 'Rp',
+                        number: true,
+                        enabled: !isPaying,
+                        onChanged: (_) => update(() {}),
                       ),
-                  ] else
-                    const Padding(
-                      padding: EdgeInsets.only(top: 14),
-                      child: Text(
-                        'Konfirmasi pembayaran QRIS secara manual sebelum menekan Bayar.',
-                        style: TextStyle(color: muted),
+                      const SizedBox(height: 8),
+                      _summaryRow(
+                        'Kembalian',
+                        money(change > 0 ? change : 0),
+                        bold: true,
                       ),
-                    ),
-                ],
+                      if (change < 0 && cashController.text.isNotEmpty)
+                        const Text(
+                          'Uang diterima kurang dari total.',
+                          style: TextStyle(color: Colors.red, fontSize: 12),
+                        ),
+                    ] else
+                      const Padding(
+                        padding: EdgeInsets.only(top: 14),
+                        child: Text(
+                          'Konfirmasi pembayaran QRIS secara manual sebelum menekan Bayar.',
+                          style: TextStyle(color: muted),
+                        ),
+                      ),
+                  ],
+                ),
               ),
+              actions: [
+                TextButton(
+                  onPressed: isPaying
+                      ? null
+                      : () => Navigator.pop(dialogContext),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: (isPaying || invalidCash) ? null : confirmPay,
+                  child: Text(isPaying ? 'Memproses...' : 'Bayar'),
+                ),
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: paymentMethod == 'cash' && change < 0
-                    ? null
-                    : () {
-                        final requestId = pendingRequestId ??= _newRequestId();
-                        cashReceived = paymentMethod == 'cash'
-                            ? int.tryParse(
-                                    cashController.text.replaceAll('.', ''),
-                                  ) ??
-                                  total
-                            : total;
-                        sales.add(
-                          Sale(
-                            queue,
-                            customer.isEmpty ? 'Tanpa nama' : customer,
-                            total,
-                            paymentMethod,
-                            requestId: requestId,
-                            items: order
-                                .map(
-                                  (line) => SaleItem(
-                                    name: line.menu.name,
-                                    unitPrice: line.menu.price,
-                                    quantity: line.qty,
-                                    note: line.note,
-                                    type: line.type,
-                                  ),
-                                )
-                                .toList(growable: false),
-                            cashReceived: paymentMethod == 'cash'
-                                ? (int.tryParse(
-                                        cashController.text.replaceAll('.', ''),
-                                      ) ??
-                                      total)
-                                : total,
-                          ),
-                        );
-                        queue++;
-                        order.clear();
-                        pendingRequestId = null;
-                        setState(() => page = PosPage.success);
-                        Navigator.pop(dialogContext);
-                      },
-                child: const Text('Bayar'),
-              ),
-            ],
           );
         },
       ),
     );
   }
 
-  Widget _success() => Scaffold(
-    body: Center(
-      child: _centerCard(
-        width: 480,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Row(
-              children: [
-                Icon(Icons.check_circle, color: Color(0xFF60A982)),
-                SizedBox(width: 9),
-                Text(
-                  'Transaksi berhasil',
-                  style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            _summaryRow('No. antrian', 'No ${queue - 1}'),
-            _summaryRow(
-              'Total',
-              money(sales.isEmpty ? 0 : sales.last.total),
-              bold: true,
-            ),
-            _summaryRow(
-              'Kembalian',
-              money(
-                paymentMethod == 'cash'
-                    ? (cashReceived - (sales.isEmpty ? 0 : sales.last.total))
-                    : 0,
+  Widget _success() {
+    final lastSale = sales.isEmpty ? null : sales.last;
+    return Scaffold(
+      body: Center(
+        child: _centerCard(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.check_circle, color: Color(0xFF60A982)),
+                  SizedBox(width: 9),
+                  Text(
+                    'Transaksi berhasil',
+                    style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
+                  ),
+                ],
               ),
-            ),
-            const SizedBox(height: 20),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _printKitchen,
-                    icon: const Icon(Icons.print_outlined),
-                    label: const Text('Cetak Dapur'),
+              const SizedBox(height: 18),
+              _summaryRow(
+                'No. antrian',
+                'No ${lastSale?.number ?? (queue - 1)}',
+              ),
+              _summaryRow(
+                'Total',
+                money(lastSale?.total ?? 0),
+                bold: true,
+              ),
+              _summaryRow(
+                'Kembalian',
+                money(
+                  lastSale != null && lastSale.method == 'cash'
+                      ? lastSale.changeAmount
+                      : 0,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _printKitchen,
+                      icon: const Icon(Icons.print_outlined),
+                      label: const Text('Cetak Dapur'),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _printReceipt,
-                    icon: const Icon(Icons.receipt_long_outlined),
-                    label: const Text('Cetak Nota'),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _printReceipt,
+                      icon: const Icon(Icons.receipt_long_outlined),
+                      label: const Text('Cetak Nota'),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: () => setState(() {
-                    customer = '';
-                    page = PosPage.dashboard;
-                  }),
-                  child: const Text('Home'),
-                ),
-              ],
-            ),
-          ],
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: () => setState(() {
+                      customer = '';
+                      selectedCustomerId = null;
+                      page = PosPage.dashboard;
+                    }),
+                    child: const Text('Home'),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Sale? get _saleForPrint {
     if (page == PosPage.detail && sales.isNotEmpty) {
@@ -1305,7 +1671,9 @@ class _PosShellState extends State<PosShell> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text('Nama dan alamat toko'),
-              Text('No. antrian: ${sale.number}  ·  ID: POS-${sale.number}'),
+              Text(
+                'No. antrian: ${sale.number}  ·  ID: POS-${sale.id ?? sale.number}',
+              ),
               Text('Kasir: $staffName  ·  Customer: ${sale.customer}'),
               Text('Waktu: $today'),
               const Divider(),
@@ -1389,46 +1757,55 @@ class _PosShellState extends State<PosShell> {
         ),
         const Divider(height: 22),
         Expanded(
-          child: ListView.separated(
-            itemCount: sales.length,
-            separatorBuilder: (_, _) => const Divider(height: 1),
-            itemBuilder: (context, index) {
-              final sale = sales[sales.length - index - 1];
-              if (saleFilter.isNotEmpty &&
-                  !sale.customer.toLowerCase().contains(
-                    saleFilter.toLowerCase(),
-                  ) &&
-                  !sale.number.toString().contains(saleFilter)) {
-                return const SizedBox.shrink();
-              }
-              return ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(
-                  backgroundColor: bluePale,
+          child: sales.isEmpty
+              ? const Center(
                   child: Text(
-                    '${sale.number}',
-                    style: const TextStyle(color: blueDark),
+                    'Belum ada transaksi pada shift ini.',
+                    style: TextStyle(color: muted),
                   ),
+                )
+              : ListView.separated(
+                  itemCount: sales.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (context, index) {
+                    final sale = sales[sales.length - index - 1];
+                    if (saleFilter.isNotEmpty &&
+                        !sale.customer.toLowerCase().contains(
+                          saleFilter.toLowerCase(),
+                        ) &&
+                        !sale.number.toString().contains(saleFilter)) {
+                      return const SizedBox.shrink();
+                    }
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: CircleAvatar(
+                        backgroundColor: bluePale,
+                        child: Text(
+                          '${sale.number}',
+                          style: const TextStyle(color: blueDark),
+                        ),
+                      ),
+                      title: Text(
+                        'No ${sale.number}  ·  ${sale.customer}${sale.voided ? '  ·  VOID' : ''}',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: sale.voided ? muted : ink,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '${_paymentLabel(sale.method)}  ·  $today',
+                      ),
+                      trailing: Text(
+                        money(sale.total),
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      onTap: () => setState(() {
+                        selectedSale = sales.indexOf(sale);
+                        page = PosPage.detail;
+                      }),
+                    );
+                  },
                 ),
-                title: Text(
-                  'No ${sale.number}  ·  ${sale.customer}${sale.voided ? '  ·  VOID' : ''}',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: sale.voided ? muted : ink,
-                  ),
-                ),
-                subtitle: Text('${_paymentLabel(sale.method)}  ·  $today'),
-                trailing: Text(
-                  money(sale.total),
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                onTap: () => setState(() {
-                  selectedSale = sales.indexOf(sale);
-                  page = PosPage.detail;
-                }),
-              );
-            },
-          ),
         ),
         Align(
           alignment: Alignment.centerRight,
@@ -1478,6 +1855,8 @@ class _PosShellState extends State<PosShell> {
                 ),
               _summaryRow('Pembayaran', _paymentLabel(sale.method)),
               _summaryRow('Total', money(sale.total), bold: true),
+              if (sale.voided && (sale.voidReason ?? '').isNotEmpty)
+                _summaryRow('Alasan void', sale.voidReason!),
               const SizedBox(height: 20),
               Row(
                 children: [
@@ -1487,7 +1866,9 @@ class _PosShellState extends State<PosShell> {
                   ),
                   const Spacer(),
                   OutlinedButton(
-                    onPressed: sale.voided ? null : _voidSale,
+                    onPressed: (sale.voided || sale.id == null)
+                        ? null
+                        : () => _voidSale(sale),
                     child: const Text('Void'),
                   ),
                   const SizedBox(width: 9),
@@ -1510,32 +1891,96 @@ class _PosShellState extends State<PosShell> {
     );
   }
 
-  Future<void> _voidSale() async {
+  Future<void> _voidSale(Sale sale) async {
+    if (sale.id == null) return;
     final reason = TextEditingController();
-    final ok = await showDialog<bool>(
+    var submitting = false;
+    String? errorText;
+
+    final voided = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: Colors.white,
-        title: const Text('Void transaksi'),
-        content: _field('Alasan void', reason, hint: 'Wajib diisi'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Batal'),
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => PopScope(
+          canPop: !submitting,
+          child: AlertDialog(
+            backgroundColor: Colors.white,
+            title: const Text('Void transaksi'),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _field(
+                    'Alasan void',
+                    reason,
+                    hint: 'Wajib diisi',
+                    enabled: !submitting,
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () => Navigator.pop(dialogContext, false),
+                child: const Text('Batal'),
+              ),
+              FilledButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final text = reason.text.trim();
+                        if (text.isEmpty) {
+                          update(() => errorText = 'Alasan void wajib diisi.');
+                          return;
+                        }
+                        update(() {
+                          submitting = true;
+                          errorText = null;
+                        });
+                        try {
+                          await _service.voidTransaction(
+                            transactionId: sale.id!,
+                            reason: text,
+                          );
+                          sale.voidReason = text;
+                          if (dialogContext.mounted) {
+                            Navigator.pop(dialogContext, true);
+                          }
+                        } on PosServiceException catch (e) {
+                          if (dialogContext.mounted) {
+                            update(() {
+                              submitting = false;
+                              errorText = e.message;
+                            });
+                          }
+                        }
+                      },
+                child: Text(submitting ? 'Memproses...' : 'Konfirmasi void'),
+              ),
+            ],
           ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.pop(context, reason.text.trim().isNotEmpty),
-            child: const Text('Konfirmasi void'),
-          ),
-        ],
+        ),
       ),
     );
-    if (ok == true) {
+
+    reason.dispose();
+    if (voided == true && mounted) {
       setState(() {
-        sales[selectedSale].voided = true;
+        sale.voided = true;
         page = PosPage.history;
       });
+      _message('Transaksi berhasil di-void.');
     }
   }
 
@@ -1545,72 +1990,94 @@ class _PosShellState extends State<PosShell> {
   }
 
   Future<void> _addCashDialog() async {
+    if (currentShiftId == null) {
+      _message('Shift belum dibuka.');
+      return;
+    }
+
     cashAdjustmentController.clear();
     cashAdjustmentReasonController.clear();
+    var submitting = false;
+
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: Colors.white,
-        title: const Text('Tambah cash ke laci'),
-        content: SizedBox(
-          width: 380,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _field(
-                'Jumlah cash',
-                cashAdjustmentController,
-                hint: 'Rp',
-                number: true,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => PopScope(
+          canPop: !submitting,
+          child: AlertDialog(
+            backgroundColor: Colors.white,
+            title: const Text('Tambah cash ke laci'),
+            content: SizedBox(
+              width: 380,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _field(
+                    'Jumlah cash',
+                    cashAdjustmentController,
+                    hint: 'Rp',
+                    number: true,
+                    enabled: !submitting,
+                  ),
+                  const SizedBox(height: 12),
+                  _field(
+                    'Alasan',
+                    cashAdjustmentReasonController,
+                    hint: 'Contoh: tambah uang kecil',
+                    enabled: !submitting,
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              _field(
-                'Alasan',
-                cashAdjustmentReasonController,
-                hint: 'Contoh: tambah uang kecil',
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () => Navigator.pop(dialogContext),
+                child: const Text('Batal'),
               ),
-              const SizedBox(height: 12),
-              const Text(
-                'Cash seharusnya shift akan bertambah sebesar nominal ini. '
-                'Pencatatan ini masih sementara karena SQL belum memiliki '
-                'tabel atau RPC untuk mutasi kas.',
-                style: TextStyle(fontSize: 12, color: muted),
+              FilledButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final amount = int.tryParse(
+                          cashAdjustmentController.text.replaceAll('.', ''),
+                        );
+                        final reason = cashAdjustmentReasonController.text
+                            .trim();
+                        if (amount == null || amount <= 0 || reason.isEmpty) {
+                          _message(
+                            'Masukkan nominal positif dan alasan penambahan.',
+                          );
+                          return;
+                        }
+                        update(() => submitting = true);
+                        try {
+                          final adjustment = await _service.addCashToShift(
+                            shiftId: currentShiftId!,
+                            amount: amount,
+                            reason: reason,
+                          );
+                          if (!mounted) return;
+                          setState(() => cashAdjustments.add(adjustment));
+                          if (dialogContext.mounted) {
+                            Navigator.pop(dialogContext);
+                          }
+                          _message('Tambahan cash ${money(amount)} dicatat.');
+                        } on PosServiceException catch (e) {
+                          if (mounted) _message(e.message);
+                          if (dialogContext.mounted) {
+                            update(() => submitting = false);
+                          }
+                        }
+                      },
+                child: Text(submitting ? 'Menyimpan...' : 'Tambah cash'),
               ),
             ],
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final amount = int.tryParse(
-                cashAdjustmentController.text.replaceAll('.', ''),
-              );
-              final reason = cashAdjustmentReasonController.text.trim();
-              if (amount == null || amount <= 0 || reason.isEmpty) {
-                _message('Masukkan nominal positif dan alasan penambahan.');
-                return;
-              }
-              setState(() {
-                cashAdded += amount;
-                cashAdjustments.add(
-                  CashAdjustment(
-                    amount: amount,
-                    reason: reason,
-                    createdAt: DateTime.now(),
-                  ),
-                );
-              });
-              Navigator.pop(dialogContext);
-              _message('Tambahan cash ${money(amount)} dicatat.');
-            },
-            child: const Text('Tambah cash'),
-          ),
-        ],
       ),
     );
   }
@@ -1661,53 +2128,75 @@ class _PosShellState extends State<PosShell> {
                   ),
                   const Spacer(),
                   FilledButton(
-                    onPressed: () => showDialog<void>(
-                      context: context,
-                      builder: (dialogContext) => AlertDialog(
-                        backgroundColor: Colors.white,
-                        title: const Text('Konfirmasi tutup shift?'),
-                        content: const Text(
-                          'Shift akan dikunci dan transaksi berikutnya mulai dari antrian 1.',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(dialogContext),
-                            child: const Text('Kembali'),
-                          ),
-                          FilledButton(
-                            onPressed: () {
-                              setState(() {
-                                closedShifts.add(
-                                  ShiftRecord(
-                                    cashier: staffName,
-                                    openingCash: openingCash,
-                                    physicalCash: physical,
-                                    cashAdded: cashAdded,
-                                    cashAdjustments:
-                                        List<CashAdjustment>.unmodifiable(
-                                          cashAdjustments,
-                                        ),
-                                    sales: List<Sale>.unmodifiable(sales),
-                                    closedAt: DateTime.now(),
-                                  ),
-                                );
-                                sales.clear();
-                                cashAdded = 0;
-                                cashAdjustments.clear();
-                                queue = 1;
-                                openingCash = 0;
-                                page = PosPage.login;
-                              });
-                              Navigator.pop(dialogContext);
-                            },
-                            child: const Text('Tutup shift'),
-                          ),
-                        ],
-                      ),
-                    ),
+                    onPressed: () => _confirmCloseShiftDialog(physical),
                     child: const Text('Konfirmasi tutup'),
                   ),
                 ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmCloseShiftDialog(int physical) async {
+    if (currentShiftId == null) {
+      _message('Shift tidak ditemukan.');
+      return;
+    }
+    var submitting = false;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => PopScope(
+          canPop: !submitting,
+          child: AlertDialog(
+            backgroundColor: Colors.white,
+            title: const Text('Konfirmasi tutup shift?'),
+            content: const Text(
+              'Shift akan dikunci dan transaksi berikutnya mulai dari antrian 1.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () => Navigator.pop(dialogContext),
+                child: const Text('Kembali'),
+              ),
+              FilledButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        update(() => submitting = true);
+                        try {
+                          await _service.closeShift(
+                            shiftId: currentShiftId!,
+                            physicalCash: physical,
+                          );
+                          await _service.signOut();
+                          if (!mounted) return;
+                          if (dialogContext.mounted) {
+                            Navigator.pop(dialogContext);
+                          }
+                          setState(() {
+                            currentProfile = null;
+                            isAdmin = false;
+                            staffName = '';
+                            _clearShiftState();
+                            page = PosPage.login;
+                          });
+                          _message('Shift berhasil ditutup.');
+                        } on PosServiceException catch (e) {
+                          if (mounted) _message(e.message);
+                          if (dialogContext.mounted) {
+                            update(() => submitting = false);
+                          }
+                        }
+                      },
+                child: Text(submitting ? 'Menutup...' : 'Tutup shift'),
               ),
             ],
           ),
@@ -1753,7 +2242,7 @@ class _PosShellState extends State<PosShell> {
             _wideOutline(
               'Logout saja (shift tetap open)',
               Icons.logout,
-              () => setState(() => page = PosPage.login),
+              _logout,
             ),
             const SizedBox(height: 8),
             _wideOutline(
@@ -1773,79 +2262,139 @@ class _PosShellState extends State<PosShell> {
     ),
   );
 
-  Widget _adminPages() {
-    final shiftSummaries = <AdminShiftSummary>[
-      for (final shift in closedShifts.reversed)
-        AdminShiftSummary(
-          cashier: shift.cashier,
-          openingCash: shift.openingCash,
-          cashAdded: shift.cashAdded,
-          expectedCash: shift.openingCash + shift.cashAdded + shift.cashSales,
-          physicalCash: shift.physicalCash,
-          difference: shift.physicalCash -
-              shift.openingCash -
-              shift.cashAdded -
-              shift.cashSales,
-        ),
-    ];
-    if (openingCash > 0 || sales.isNotEmpty || cashAdded > 0) {
-      shiftSummaries.add(
-        AdminShiftSummary(
-          cashier: staffName,
-          openingCash: openingCash,
-          cashAdded: cashAdded,
-          expectedCash: cashExpected,
-          physicalCash: 0,
-          difference: 0,
-        ),
-      );
-    }
-
-    return AdminPages(
-      adminName: staffName,
-      revenue: allCashSales + allQrisSales,
-      transactionCount: allSales.length,
-      cashTotal: allCashSales,
-      qrisTotal: allQrisSales,
-      shifts: shiftSummaries,
-      menus: menus,
-      cashiers: cashiers,
-      formatCurrency: money,
-      onLogout: () => setState(() => page = PosPage.login),
-      onSaveMenu: (index, menu) {
+  Widget _adminPages() => AdminPages(
+    adminName: staffName,
+    report: adminReport,
+    reportLoading: adminReportLoading,
+    selectedDate: adminSelectedDate,
+    selectedCashierId: adminSelectedCashierId,
+    menus: menus,
+    cashiers: cashiers,
+    formatCurrency: money,
+    onLogout: _logout,
+    onLoadReport: _loadAdminReport,
+    onSaveMenu: (menu) async {
+      try {
+        await _service.saveMenu(menu);
+        final updatedMenus = await _service.fetchMenus();
+        if (!mounted) return false;
         setState(() {
-          if (index == null) {
-            menus.add(menu);
-          } else {
-            menus[index] = menu;
-          }
+          menus
+            ..clear()
+            ..addAll(updatedMenus);
         });
-      },
-      onToggleMenu: (index) => setState(() {
-        menus[index].active = !menus[index].active;
-      }),
-      onRegisterCashier: (name, username, password) {
+        _message(
+          menu.id == null ? 'Menu ditambahkan.' : 'Menu diperbarui.',
+        );
+        return true;
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+        return false;
+      }
+    },
+    onToggleMenu: (menu) async {
+      try {
+        await _service.toggleMenuActive(menu);
+        final updatedMenus = await _service.fetchMenus();
+        if (!mounted) return;
         setState(() {
-          cashiers.add({
-            'name': name,
-            'username': username,
-            'status': 'Aktif',
-          });
+          menus
+            ..clear()
+            ..addAll(updatedMenus);
+        });
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+      }
+    },
+    onUploadMenuImage: (bytes, fileName) async {
+      try {
+        return await _service.uploadMenuImage(
+          bytes: bytes,
+          fileName: fileName,
+        );
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+        return null;
+      }
+    },
+    onRegisterCashier: (name, usernameValue, passwordValue) async {
+      try {
+        await _service.registerCashier(
+          name: name,
+          username: usernameValue,
+          password: passwordValue,
+        );
+        final updatedCashiers = await _service.fetchCashiers();
+        if (!mounted) return false;
+        setState(() {
+          cashiers
+            ..clear()
+            ..addAll(updatedCashiers);
         });
         _message('Kasir didaftarkan.');
-      },
-      onToggleCashier: (cashier) => setState(() {
-        cashier['status'] =
-            cashier['status'] == 'Aktif' ? 'Nonaktif' : 'Aktif';
-      }),
-      onResetPassword: (username) =>
-          _message('Reset password untuk $username siap dihubungkan ke backend.'),
-      onViewTransactions: _showAdminTransactions,
-      onExport: () => _message('Ekspor laporan siap dihubungkan.'),
-    );
-  }
+        return true;
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+        return false;
+      }
+    },
+    onToggleCashier: (cashier) async {
+      try {
+        await _service.toggleCashierActive(cashier);
+        final updatedCashiers = await _service.fetchCashiers();
+        if (!mounted) return;
+        setState(() {
+          cashiers
+            ..clear()
+            ..addAll(updatedCashiers);
+        });
+        _message(
+          cashier.isActive ? 'Kasir dinonaktifkan.' : 'Kasir diaktifkan.',
+        );
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+      }
+    },
+    onResetPassword: (cashier, newPassword) async {
+      try {
+        await _service.resetCashierPassword(
+          userId: cashier.id,
+          password: newPassword,
+        );
+        if (!mounted) return false;
+        _message('Password untuk ${cashier.username} berhasil direset.');
+        return true;
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+        return false;
+      }
+    },
+    onUpdateUsername: (cashier, newUsername) async {
+      try {
+        await _service.updateCashierUsername(
+          userId: cashier.id,
+          username: newUsername,
+        );
+        final updatedCashiers = await _service.fetchCashiers();
+        if (!mounted) return false;
+        setState(() {
+          cashiers
+            ..clear()
+            ..addAll(updatedCashiers);
+        });
+        _message('Username kasir diubah menjadi $newUsername.');
+        return true;
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+        return false;
+      }
+    },
+    onViewTransactions: _showAdminTransactions,
+    onExport: _exportAdminReport,
+  );
 
   void _showAdminTransactions() {
+    final txs = adminReport.transactions;
     showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1853,26 +2402,98 @@ class _PosShellState extends State<PosShell> {
         title: const Text('Transaksi harian'),
         content: SizedBox(
           width: 520,
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              for (final sale in allSales.toList().reversed)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('Antrian ${sale.number} · ${sale.customer}'),
-                  subtitle: Text(
-                    '${sale.method.toUpperCase()}${sale.voided ? ' · VOID' : ''} · '
-                    '${sale.items.map((item) => '${item.name} × ${item.quantity}').join(', ')}',
-                  ),
-                  trailing: Text(money(sale.total)),
+          child: txs.isEmpty
+              ? const Text(
+                  'Belum ada transaksi pada filter ini.',
+                  style: TextStyle(color: muted),
+                )
+              : ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final sale in txs)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          'Antrian ${sale.number} · ${sale.customer}'
+                          '${sale.cashierName.isEmpty ? '' : ' (${sale.cashierName})'}',
+                        ),
+                        subtitle: Text(
+                          '${sale.method.toUpperCase()}${sale.voided ? ' · VOID' : ''} · '
+                          '${sale.items.map((item) => '${item.name} × ${item.quantity}').join(', ')}',
+                        ),
+                        trailing: Text(money(sale.total)),
+                      ),
+                  ],
                 ),
-            ],
-          ),
         ),
         actions: [
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Tutup'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _exportAdminReport() {
+    final dateStr =
+        '${adminSelectedDate.day.toString().padLeft(2, '0')}/'
+        '${adminSelectedDate.month.toString().padLeft(2, '0')}/'
+        '${adminSelectedDate.year}';
+    final buffer = StringBuffer()
+      ..writeln('Tanggal,$dateStr')
+      ..writeln('Omzet,${adminReport.revenue}')
+      ..writeln('Transaksi,${adminReport.transactionCount}')
+      ..writeln('Cash,${adminReport.cashTotal}')
+      ..writeln('QRIS,${adminReport.qrisTotal}')
+      ..writeln()
+      ..writeln('Kasir,Status,Modal Awal,Tambah Cash,Cash Seharusnya,Uang Fisik,Selisih');
+    for (final s in adminReport.shifts) {
+      buffer.writeln(
+        '"${s.cashier.replaceAll('"', '""')}",${s.status},${s.openingCash},'
+        '${s.cashAdded},${s.expectedCash},${s.physicalCash ?? ''},${s.difference ?? ''}',
+      );
+    }
+    buffer
+      ..writeln()
+      ..writeln('Antrian,Kasir,Customer,Metode,Status,Total');
+    for (final tx in adminReport.transactions) {
+      buffer.writeln(
+        '${tx.number},"${tx.cashierName.replaceAll('"', '""')}",'
+        '"${tx.customer.replaceAll('"', '""')}",${tx.method},'
+        '${tx.voided ? 'void' : 'selesai'},${tx.total}',
+      );
+    }
+    final csv = buffer.toString();
+
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: Colors.white,
+        title: const Text('Ekspor laporan (CSV)'),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              csv,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Tutup'),
+          ),
+          FilledButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: csv));
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
+              if (mounted) _message('Laporan CSV disalin ke clipboard.');
+            },
+            icon: const Icon(Icons.copy, size: 17),
+            label: const Text('Salin CSV'),
           ),
         ],
       ),
@@ -1885,7 +2506,9 @@ class _PosShellState extends State<PosShell> {
     String? hint,
     bool obscure = false,
     bool number = false,
+    bool enabled = true,
     ValueChanged<String>? onChanged,
+    ValueChanged<String>? onSubmitted,
   }) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -1894,23 +2517,28 @@ class _PosShellState extends State<PosShell> {
       TextField(
         controller: controller,
         obscureText: obscure,
+        enabled: enabled,
         keyboardType: number ? TextInputType.number : TextInputType.text,
         onChanged: onChanged,
+        onSubmitted: onSubmitted,
         decoration: InputDecoration(hintText: hint),
       ),
     ],
   );
 
-  Widget _primaryButton(String label, IconData icon, VoidCallback onPressed) =>
-      SizedBox(
-        width: double.infinity,
-        height: 46,
-        child: FilledButton.icon(
-          onPressed: onPressed,
-          icon: Icon(icon, size: 18),
-          label: Text(label),
-        ),
-      );
+  Widget _primaryButton(
+    String label,
+    IconData icon,
+    VoidCallback? onPressed,
+  ) => SizedBox(
+    width: double.infinity,
+    height: 46,
+    child: FilledButton.icon(
+      onPressed: onPressed,
+      icon: Icon(icon, size: 18),
+      label: Text(label),
+    ),
+  );
 
   Widget _centerCard({required double width, required Widget child}) => Center(
     child: SingleChildScrollView(
@@ -1962,8 +2590,7 @@ class _PosShellState extends State<PosShell> {
         ),
       );
 
-  void _message(String message) =>
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+  void _message(String message) => ScaffoldMessenger.of(
+    context,
+  ).showSnackBar(SnackBar(content: Text(message)));
 }
-

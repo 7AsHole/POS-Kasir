@@ -33,6 +33,7 @@ migrate_working_dir/
 /build/
 /coverage/
 /supabase.local.json
+/supabase.example.json
 
 # Symbolication related
 app.*.symbols
