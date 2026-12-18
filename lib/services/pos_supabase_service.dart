@@ -180,11 +180,7 @@ class PosSupabaseService {
       adjustments = const [];
     }
 
-    return OpenShiftState(
-      shift: shift,
-      sales: sales,
-      adjustments: adjustments,
-    );
+    return OpenShiftState(shift: shift, sales: sales, adjustments: adjustments);
   }
 
   Future<CashAdjustment> addCashToShift({
@@ -206,6 +202,30 @@ class PosSupabaseService {
       throw PosServiceException('Gagal mencatat tambahan cash: ${e.message}');
     } catch (e) {
       throw PosServiceException('Gagal mencatat tambahan cash: $e');
+    }
+  }
+
+  Future<CashAdjustment> withdrawCashFromShift({
+    required int shiftId,
+    required int amount,
+    required String reason,
+  }) async {
+    try {
+      final result = await _client.rpc(
+        'keluar_cash_shift',
+        params: {
+          'p_shift_id': shiftId,
+          'p_nominal': amount,
+          'p_alasan': reason.trim(),
+        },
+      );
+      return CashAdjustment.fromMap(Map<String, dynamic>.from(result as Map));
+    } on PostgrestException catch (e) {
+      throw PosServiceException(
+        'Gagal mencatat pengeluaran cash: ${e.message}',
+      );
+    } catch (e) {
+      throw PosServiceException('Gagal mencatat pengeluaran cash: $e');
     }
   }
 
@@ -252,9 +272,7 @@ class PosSupabaseService {
         .toLowerCase()
         .replaceAll(RegExp(r'[^a-z0-9._-]+'), '_')
         .replaceAll(RegExp(r'^_+|_+$'), '');
-    final ext = cleanedName.contains('.')
-        ? cleanedName.split('.').last
-        : 'png';
+    final ext = cleanedName.contains('.') ? cleanedName.split('.').last : 'png';
     final contentType = switch (ext) {
       'jpg' || 'jpeg' => 'image/jpeg',
       'webp' => 'image/webp',
@@ -536,11 +554,10 @@ class PosSupabaseService {
     final endIso = endWibUtc.toIso8601String();
 
     try {
-      final profileRows = await _client
-          .from('profiles')
-          .select('id, nama');
+      final profileRows = await _client.from('profiles').select('id, nama');
       final nameById = <String, String>{
-        for (final row in (profileRows as List<dynamic>).whereType<Map<String, dynamic>>())
+        for (final row
+            in (profileRows as List<dynamic>).whereType<Map<String, dynamic>>())
           (row['id'] as String): (row['nama'] as String? ?? ''),
       };
 
@@ -592,7 +609,8 @@ class PosSupabaseService {
               .select('shift_id, nominal')
               .inFilter('shift_id', shiftIds);
           for (final row
-              in (mutasiRows as List<dynamic>).whereType<Map<String, dynamic>>()) {
+              in (mutasiRows as List<dynamic>)
+                  .whereType<Map<String, dynamic>>()) {
             final sId = (row['shift_id'] as num?)?.toInt();
             final nominal = (row['nominal'] as num?)?.toInt() ?? 0;
             if (sId != null) {
@@ -614,7 +632,8 @@ class PosSupabaseService {
             .eq('status', 'selesai')
             .eq('metode', 'cash');
         for (final row
-            in (shiftTxRows as List<dynamic>).whereType<Map<String, dynamic>>()) {
+            in (shiftTxRows as List<dynamic>)
+                .whereType<Map<String, dynamic>>()) {
           final sId = (row['shift_id'] as num?)?.toInt();
           final total = (row['total'] as num?)?.toInt() ?? 0;
           if (sId != null) {
@@ -642,6 +661,7 @@ class PosSupabaseService {
             shift.openingCash + cashAdded + (cashSalesByShift[shift.id] ?? 0);
         final expectedCash = shift.expectedCash ?? computedExpected;
         return AdminShiftSummary(
+          id: shift.id,
           cashier: nameById[shift.cashierId] ?? 'Kasir',
           status: shift.status,
           openingCash: shift.openingCash,

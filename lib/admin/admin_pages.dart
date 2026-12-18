@@ -32,6 +32,7 @@ class AdminPages extends StatefulWidget {
     required this.onResetPassword,
     required this.onUpdateUsername,
     required this.onViewTransactions,
+    required this.onForceCloseShift,
     required this.onExport,
     super.key,
   });
@@ -58,6 +59,8 @@ class AdminPages extends StatefulWidget {
   final Future<bool> Function(StaffProfile cashier, String newUsername)
   onUpdateUsername;
   final VoidCallback onViewTransactions;
+  final Future<void> Function(AdminShiftSummary shift, int physicalCash)
+  onForceCloseShift;
   final VoidCallback onExport;
 
   @override
@@ -138,6 +141,41 @@ class _AdminPagesState extends State<AdminPages> {
       return;
     }
     await widget.onLoadReport(parsed, _cashierFilterId);
+  }
+
+  Future<void> _forceCloseShift(AdminShiftSummary shift) async {
+    final controller = TextEditingController();
+    final physical = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: Colors.white,
+        title: Text('Tutup shift ${shift.cashier}?'),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(labelText: 'Uang fisik di laci'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final parsed = int.tryParse(
+                controller.text.replaceAll('.', '').trim(),
+              );
+              if (parsed == null || parsed < 0) return;
+              Navigator.pop(dialogContext, parsed);
+            },
+            child: const Text('Konfirmasi'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (physical == null) return;
+    await widget.onForceCloseShift(shift, physical);
   }
 
   @override
@@ -269,7 +307,10 @@ class _AdminPagesState extends State<AdminPages> {
                         suffixIcon: IconButton(
                           tooltip: 'Pilih tanggal',
                           onPressed: widget.reportLoading ? null : _pickDate,
-                          icon: const Icon(Icons.calendar_today_outlined, size: 18),
+                          icon: const Icon(
+                            Icons.calendar_today_outlined,
+                            size: 18,
+                          ),
                         ),
                       ),
                     ),
@@ -356,7 +397,7 @@ class _AdminPagesState extends State<AdminPages> {
           _tableHeader(const [
             'Kasir',
             'Modal awal',
-            'Tambah cash',
+            'Mutasi kas net',
             'Cash seharusnya',
             'Uang fisik',
             'Selisih',
@@ -389,6 +430,26 @@ class _AdminPagesState extends State<AdminPages> {
                     ],
                   ),
           ),
+          const SizedBox(height: 10),
+          if (widget.report.shifts.any((shift) => shift.status == 'open'))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final shift in widget.report.shifts.where(
+                    (s) => s.status == 'open',
+                  ))
+                    OutlinedButton.icon(
+                      onPressed: widget.reportLoading
+                          ? null
+                          : () => _forceCloseShift(shift),
+                      icon: const Icon(Icons.lock_outline, size: 16),
+                      label: Text('Tutup shift ${shift.cashier}'),
+                    ),
+                ],
+              ),
+            ),
           const SizedBox(height: 10),
           Wrap(
             spacing: 9,
@@ -553,15 +614,22 @@ class _MenuManagementState extends State<_MenuManagement> {
       final picked = await FilePicker.pickFile(type: FileType.image);
       if (picked == null) return;
       final bytes = await picked.readAsBytes();
+      if (bytes.lengthInBytes > 2 * 1024 * 1024) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Gambar maksimal 2 MB.')),
+          );
+        }
+        return;
+      }
       final url = await widget.onUploadImage(bytes, picked.name);
       if (url != null && mounted) {
         setState(() => imageUrl.text = url);
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Gagal memilih gambar: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Gagal memilih gambar: $e')));
       }
     } finally {
       if (mounted) setState(() => uploadingImage = false);
@@ -673,14 +741,9 @@ class _MenuManagementState extends State<_MenuManagement> {
                             onPressed: (saving || uploadingImage)
                                 ? null
                                 : _pickAndUploadImage,
-                            icon: const Icon(
-                              Icons.image_outlined,
-                              size: 17,
-                            ),
+                            icon: const Icon(Icons.image_outlined, size: 17),
                             label: Text(
-                              uploadingImage
-                                  ? 'Mengunggah...'
-                                  : 'Pilih gambar',
+                              uploadingImage ? 'Mengunggah...' : 'Pilih gambar',
                             ),
                           ),
                         ),
@@ -704,14 +767,12 @@ class _MenuManagementState extends State<_MenuManagement> {
                     ),
                     const SizedBox(height: 9),
                     DropdownButtonFormField<bool>(
+                      key: ValueKey('status-$editingId-$active'),
                       initialValue: active,
                       decoration: const InputDecoration(labelText: 'Status'),
                       items: const [
                         DropdownMenuItem(value: true, child: Text('Aktif')),
-                        DropdownMenuItem(
-                          value: false,
-                          child: Text('Nonaktif'),
-                        ),
+                        DropdownMenuItem(value: false, child: Text('Nonaktif')),
                       ],
                       onChanged: (value) =>
                           setState(() => active = value ?? active),
@@ -756,9 +817,7 @@ class _MenuManagementState extends State<_MenuManagement> {
             children: [
               _MenuThumbnail(url: menu.imageUrl, size: 34),
               const SizedBox(width: 8),
-              Expanded(
-                child: Text(menu.name, overflow: TextOverflow.ellipsis),
-              ),
+              Expanded(child: Text(menu.name, overflow: TextOverflow.ellipsis)),
             ],
           ),
         ),
@@ -1054,8 +1113,7 @@ class _CashierManagement extends StatelessWidget {
                         if (trimmed.isEmpty ||
                             !RegExp(r'^[a-z0-9._-]+$').hasMatch(trimmed)) {
                           update(
-                            () => errorText =
-                                'Username hanya boleh huruf kecil, angka, titik, _, atau -.',
+                            () => errorText = 'Username hanya boleh huruf kecil, angka, titik, _, atau -.',
                           );
                           return;
                         }
@@ -1150,7 +1208,8 @@ class _CashierManagement extends StatelessWidget {
                         }
                         if (password.text != confirm.text) {
                           update(
-                            () => errorText = 'Konfirmasi password tidak cocok.',
+                            () =>
+                                errorText = 'Konfirmasi password tidak cocok.',
                           );
                           return;
                         }

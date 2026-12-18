@@ -33,6 +33,10 @@ String get supabaseProjectUrl {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await SystemChrome.setPreferredOrientations(const [
+    DeviceOrientation.landscapeLeft,
+    DeviceOrientation.landscapeRight,
+  ]);
   if (isSupabaseConfigured) {
     await Supabase.initialize(
       url: supabaseProjectUrl,
@@ -75,9 +79,8 @@ class PosKasirApp extends StatelessWidget {
     theme: ThemeData(
       useMaterial3: true,
       scaffoldBackgroundColor: Colors.white,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: blue,
-      ).copyWith(primary: blueDark, surface: Colors.white),
+      colorScheme: ColorScheme.fromSeed(seedColor: blue)
+          .copyWith(primary: blueDark, surface: Colors.white),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: const Color(0xFFF8FAFC),
@@ -148,6 +151,7 @@ class _PosShellState extends State<PosShell> {
   String kasirMenuSearch = '';
   String saleFilter = '';
   int? togglingMenuId;
+  bool refreshingMenus = false;
 
   DateTime get _nowWib => DateTime.now().toUtc().add(const Duration(hours: 7));
   late DateTime adminSelectedDate = DateTime(
@@ -201,6 +205,36 @@ class _PosShellState extends State<PosShell> {
   String get today {
     final wib = _nowWib;
     return '${wib.day.toString().padLeft(2, '0')}/${wib.month.toString().padLeft(2, '0')}/${wib.year}';
+  }
+
+  String _saleTime(Sale sale) {
+    final value = sale.createdAt;
+    if (value == null) return today;
+    return '${value.day.toString().padLeft(2, '0')}/${value.month.toString().padLeft(2, '0')}/${value.year} '
+        '${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _refreshMenus() async {
+    if (refreshingMenus) return;
+    setState(() => refreshingMenus = true);
+    try {
+      final updated = await _service.fetchMenus();
+      if (!mounted) return;
+      setState(() {
+        menus
+          ..clear()
+          ..addAll(updated);
+        for (final line in order) {
+          final fresh = updated.where((menu) => menu.id == line.menu.id);
+          if (fresh.isNotEmpty) line.menu = fresh.first;
+        }
+      });
+      _message('Menu berhasil diperbarui.');
+    } on PosServiceException catch (e) {
+      if (mounted) _message(e.message);
+    } finally {
+      if (mounted) setState(() => refreshingMenus = false);
+    }
   }
 
   @override
@@ -392,9 +426,7 @@ class _PosShellState extends State<PosShell> {
   @override
   Widget build(BuildContext context) {
     if (checkingSession) {
-      return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
-      );
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
     switch (page) {
@@ -702,9 +734,25 @@ class _PosShellState extends State<PosShell> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Pilih menu',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Pilih menu',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Perbarui menu dan harga',
+                onPressed: refreshingMenus ? null : _refreshMenus,
+                icon: refreshingMenus
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh),
+              ),
+            ],
           ),
           const SizedBox(height: 10),
           SizedBox(
@@ -868,9 +916,7 @@ class _PosShellState extends State<PosShell> {
                         subtitle: Text(
                           '${money(menu.price)}  ·  ${menu.active ? 'Tersedia' : 'Habis / Nonaktif'}',
                           style: TextStyle(
-                            color: menu.active
-                                ? Colors.green.shade700
-                                : muted,
+                            color: menu.active ? Colors.green.shade700 : muted,
                             fontSize: 12,
                           ),
                         ),
@@ -1133,12 +1179,7 @@ class _PosShellState extends State<PosShell> {
                       .firstOrNull;
                   if (existing == null) {
                     order.add(
-                      OrderLine(
-                        menu,
-                        qty,
-                        note: trimmedNote,
-                        type: type,
-                      ),
+                      OrderLine(menu, qty, note: trimmedNote, type: type),
                     );
                   } else {
                     existing.qty += qty;
@@ -1307,9 +1348,9 @@ class _PosShellState extends State<PosShell> {
                                     )) {
                                       customers.add(saved);
                                       customers.sort(
-                                        (a, b) => a.name.toLowerCase().compareTo(
-                                          b.name.toLowerCase(),
-                                        ),
+                                        (a, b) => a.name
+                                            .toLowerCase()
+                                            .compareTo(b.name.toLowerCase()),
                                       );
                                     }
                                     customer = saved.name;
@@ -1386,7 +1427,9 @@ class _PosShellState extends State<PosShell> {
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, update) {
           final rawCash = cashController.text.replaceAll('.', '').trim();
-          final parsedCash = rawCash.isEmpty ? 0 : (int.tryParse(rawCash) ?? -1);
+          final parsedCash = rawCash.isEmpty
+              ? 0
+              : (int.tryParse(rawCash) ?? -1);
           final change = parsedCash - total;
           final invalidCash = paymentMethod == 'cash' && change < 0;
 
@@ -1398,7 +1441,9 @@ class _PosShellState extends State<PosShell> {
               int? customerId = selectedCustomerId;
               var customerName = customer.trim();
               if (customerId == null && customerName.isNotEmpty) {
-                final created = await _service.createOrGetCustomer(customerName);
+                final created = await _service.createOrGetCustomer(
+                  customerName,
+                );
                 customerId = created.id;
                 customerName = created.name;
               }
@@ -1479,7 +1524,7 @@ class _PosShellState extends State<PosShell> {
                       onSelectionChanged: isPaying
                           ? null
                           : (value) =>
-                              update(() => paymentMethod = value.first),
+                                update(() => paymentMethod = value.first),
                     ),
                     if (paymentMethod == 'cash') ...[
                       const SizedBox(height: 12),
@@ -1490,6 +1535,27 @@ class _PosShellState extends State<PosShell> {
                         number: true,
                         enabled: !isPaying,
                         onChanged: (_) => update(() {}),
+                      ),
+                      const SizedBox(height: 7),
+                      Wrap(
+                        spacing: 7,
+                        children: [
+                          for (final option in <(String, int)>[
+                            ('Uang pas', total),
+                            ('50 rb', 50000),
+                            ('100 rb', 100000),
+                          ])
+                            OutlinedButton(
+                              onPressed: isPaying
+                                  ? null
+                                  : () {
+                                      cashController.text = money(option.$2)
+                                          .replaceFirst('Rp ', '');
+                                      update(() {});
+                                    },
+                              child: Text(option.$1),
+                            ),
+                        ],
                       ),
                       const SizedBox(height: 8),
                       _summaryRow(
@@ -1557,11 +1623,7 @@ class _PosShellState extends State<PosShell> {
                 'No. antrian',
                 'No ${lastSale?.number ?? (queue - 1)}',
               ),
-              _summaryRow(
-                'Total',
-                money(lastSale?.total ?? 0),
-                bold: true,
-              ),
+              _summaryRow('Total', money(lastSale?.total ?? 0), bold: true),
               _summaryRow(
                 'Kembalian',
                 money(
@@ -1628,7 +1690,7 @@ class _PosShellState extends State<PosShell> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text('Customer: ${sale.customer}'),
-              Text('Waktu: $today'),
+              Text('Waktu: ${_saleTime(sale)}'),
               const Divider(),
               for (final item in sale.items)
                 Padding(
@@ -1670,12 +1732,12 @@ class _PosShellState extends State<PosShell> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Nama dan alamat toko'),
+              const Text('POS Kasir'),
               Text(
                 'No. antrian: ${sale.number}  ·  ID: POS-${sale.id ?? sale.number}',
               ),
               Text('Kasir: $staffName  ·  Customer: ${sale.customer}'),
-              Text('Waktu: $today'),
+              Text('Waktu: ${_saleTime(sale)}'),
               const Divider(),
               for (final item in sale.items)
                 _summaryRow(
@@ -1737,7 +1799,7 @@ class _PosShellState extends State<PosShell> {
                     bold: true,
                   ),
                   _summaryRow('Cash di kasir awal', money(openingCash)),
-                  _summaryRow('Tambahan cash', money(cashAdded)),
+                  _summaryRow('Mutasi kas (net)', money(cashAdded)),
                   _summaryRow('Cash seharusnya', money(cashExpected)),
                 ],
               ),
@@ -1793,7 +1855,7 @@ class _PosShellState extends State<PosShell> {
                         ),
                       ),
                       subtitle: Text(
-                        '${_paymentLabel(sale.method)}  ·  $today',
+                        '${_paymentLabel(sale.method)}  ·  ${_saleTime(sale)}',
                       ),
                       trailing: Text(
                         money(sale.total),
@@ -1891,7 +1953,7 @@ class _PosShellState extends State<PosShell> {
     );
   }
 
-  Future<void> _voidSale(Sale sale) async {
+  Future<void> _voidSale(Sale sale, {bool returnToAdmin = false}) async {
     if (sale.id == null) return;
     final reason = TextEditingController();
     var submitting = false;
@@ -1978,8 +2040,11 @@ class _PosShellState extends State<PosShell> {
     if (voided == true && mounted) {
       setState(() {
         sale.voided = true;
-        page = PosPage.history;
+        if (!returnToAdmin) page = PosPage.history;
       });
+      if (returnToAdmin) {
+        await _loadAdminReport(adminSelectedDate, adminSelectedCashierId);
+      }
       _message('Transaksi berhasil di-void.');
     }
   }
@@ -1998,6 +2063,7 @@ class _PosShellState extends State<PosShell> {
     cashAdjustmentController.clear();
     cashAdjustmentReasonController.clear();
     var submitting = false;
+    var isWithdrawal = false;
 
     await showDialog<void>(
       context: context,
@@ -2007,13 +2073,26 @@ class _PosShellState extends State<PosShell> {
           canPop: !submitting,
           child: AlertDialog(
             backgroundColor: Colors.white,
-            title: const Text('Tambah cash ke laci'),
+            title: Text(
+              isWithdrawal ? 'Catat cash keluar' : 'Tambah cash ke laci',
+            ),
             content: SizedBox(
               width: 380,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('Tambah')),
+                      ButtonSegment(value: true, label: Text('Pengeluaran')),
+                    ],
+                    selected: {isWithdrawal},
+                    onSelectionChanged: submitting
+                        ? null
+                        : (value) => update(() => isWithdrawal = value.first),
+                  ),
+                  const SizedBox(height: 12),
                   _field(
                     'Jumlah cash',
                     cashAdjustmentController,
@@ -2025,7 +2104,9 @@ class _PosShellState extends State<PosShell> {
                   _field(
                     'Alasan',
                     cashAdjustmentReasonController,
-                    hint: 'Contoh: tambah uang kecil',
+                    hint: isWithdrawal
+                        ? 'Contoh: beli kebutuhan toko'
+                        : 'Contoh: tambah uang kecil',
                     enabled: !submitting,
                   ),
                 ],
@@ -2047,25 +2128,40 @@ class _PosShellState extends State<PosShell> {
                         );
                         final reason = cashAdjustmentReasonController.text
                             .trim();
-                        if (amount == null || amount <= 0 || reason.isEmpty) {
+                        if (amount == null ||
+                            amount <= 0 ||
+                            reason.isEmpty ||
+                            (isWithdrawal && amount > cashExpected)) {
                           _message(
-                            'Masukkan nominal positif dan alasan penambahan.',
+                            isWithdrawal &&
+                                    amount != null &&
+                                    amount > cashExpected
+                                ? 'Pengeluaran melebihi cash yang tersedia.'
+                                : 'Masukkan nominal positif dan alasan.',
                           );
                           return;
                         }
                         update(() => submitting = true);
                         try {
-                          final adjustment = await _service.addCashToShift(
-                            shiftId: currentShiftId!,
-                            amount: amount,
-                            reason: reason,
-                          );
+                          final adjustment = isWithdrawal
+                              ? await _service.withdrawCashFromShift(
+                                  shiftId: currentShiftId!,
+                                  amount: amount,
+                                  reason: reason,
+                                )
+                              : await _service.addCashToShift(
+                                  shiftId: currentShiftId!,
+                                  amount: amount,
+                                  reason: reason,
+                                );
                           if (!mounted) return;
                           setState(() => cashAdjustments.add(adjustment));
                           if (dialogContext.mounted) {
                             Navigator.pop(dialogContext);
                           }
-                          _message('Tambahan cash ${money(amount)} dicatat.');
+                          _message(
+                            '${isWithdrawal ? 'Pengeluaran' : 'Tambahan'} cash ${money(amount)} dicatat.',
+                          );
                         } on PosServiceException catch (e) {
                           if (mounted) _message(e.message);
                           if (dialogContext.mounted) {
@@ -2073,7 +2169,13 @@ class _PosShellState extends State<PosShell> {
                           }
                         }
                       },
-                child: Text(submitting ? 'Menyimpan...' : 'Tambah cash'),
+                child: Text(
+                  submitting
+                      ? 'Menyimpan...'
+                      : isWithdrawal
+                      ? 'Catat pengeluaran'
+                      : 'Tambah cash',
+                ),
               ),
             ],
           ),
@@ -2083,8 +2185,8 @@ class _PosShellState extends State<PosShell> {
   }
 
   Widget _closeShift() {
-    final physical =
-        int.tryParse(physicalController.text.replaceAll('.', '')) ?? 0;
+    final physicalText = physicalController.text.replaceAll('.', '').trim();
+    final physical = int.tryParse(physicalText);
     final expected = cashExpected;
     return Scaffold(
       body: Center(
@@ -2102,7 +2204,7 @@ class _PosShellState extends State<PosShell> {
               _summaryRow('Modal awal', money(openingCash)),
               _summaryRow('Total cash', money(cashSales)),
               _summaryRow('Total QRIS', money(qrisSales)),
-              _summaryRow('Tambahan cash', money(cashAdded)),
+              _summaryRow('Mutasi kas (net)', money(cashAdded)),
               _summaryRow('Cash seharusnya', money(expected), bold: true),
               const SizedBox(height: 13),
               _field(
@@ -2112,8 +2214,20 @@ class _PosShellState extends State<PosShell> {
                 number: true,
                 onChanged: (_) => setState(() {}),
               ),
+              if (physicalText.isEmpty || physical == null)
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text(
+                    'Masukkan uang fisik dengan angka yang valid.',
+                    style: TextStyle(color: Colors.red, fontSize: 12),
+                  ),
+                ),
               const SizedBox(height: 8),
-              _summaryRow('Selisih', money(physical - expected), bold: true),
+              _summaryRow(
+                'Selisih',
+                money((physical ?? 0) - expected),
+                bold: true,
+              ),
               const SizedBox(height: 8),
               const Text(
                 'Antrian berikutnya mulai dari 1',
@@ -2128,7 +2242,9 @@ class _PosShellState extends State<PosShell> {
                   ),
                   const Spacer(),
                   FilledButton(
-                    onPressed: () => _confirmCloseShiftDialog(physical),
+                    onPressed: physical == null
+                        ? null
+                        : () => _confirmCloseShiftDialog(physical),
                     child: const Text('Konfirmasi tutup'),
                   ),
                 ],
@@ -2141,6 +2257,10 @@ class _PosShellState extends State<PosShell> {
   }
 
   Future<void> _confirmCloseShiftDialog(int physical) async {
+    if (physicalController.text.replaceAll('.', '').trim().isEmpty) {
+      _message('Uang fisik wajib diisi.');
+      return;
+    }
     if (currentShiftId == null) {
       _message('Shift tidak ditemukan.');
       return;
@@ -2219,12 +2339,15 @@ class _PosShellState extends State<PosShell> {
             ),
             const SizedBox(height: 12),
             _summaryRow('Printer', 'Belum terhubung'),
-            _summaryRow('Tambahan cash shift ini', money(cashAdded)),
+            _summaryRow('Mutasi kas (net)', money(cashAdded)),
             for (final adjustment in cashAdjustments.reversed.take(3))
-              _summaryRow(adjustment.reason, money(adjustment.amount)),
+              _summaryRow(
+                '${adjustment.amount < 0 ? 'Keluar' : 'Masuk'} · ${adjustment.reason}',
+                money(adjustment.amount.abs()),
+              ),
             const SizedBox(height: 12),
             _wideOutline(
-              'Tambah cash ke laci',
+              'Tambah / keluarkan cash',
               Icons.add_card_outlined,
               _addCashDialog,
             ),
@@ -2283,9 +2406,7 @@ class _PosShellState extends State<PosShell> {
             ..clear()
             ..addAll(updatedMenus);
         });
-        _message(
-          menu.id == null ? 'Menu ditambahkan.' : 'Menu diperbarui.',
-        );
+        _message(menu.id == null ? 'Menu ditambahkan.' : 'Menu diperbarui.');
         return true;
       } on PosServiceException catch (e) {
         if (mounted) _message(e.message);
@@ -2308,10 +2429,7 @@ class _PosShellState extends State<PosShell> {
     },
     onUploadMenuImage: (bytes, fileName) async {
       try {
-        return await _service.uploadMenuImage(
-          bytes: bytes,
-          fileName: fileName,
-        );
+        return await _service.uploadMenuImage(bytes: bytes, fileName: fileName);
       } on PosServiceException catch (e) {
         if (mounted) _message(e.message);
         return null;
@@ -2390,6 +2508,18 @@ class _PosShellState extends State<PosShell> {
       }
     },
     onViewTransactions: _showAdminTransactions,
+    onForceCloseShift: (shift, physicalCash) async {
+      try {
+        await _service.closeShift(
+          shiftId: shift.id,
+          physicalCash: physicalCash,
+        );
+        await _loadAdminReport(adminSelectedDate, adminSelectedCashierId);
+        if (mounted) _message('Shift ${shift.cashier} berhasil ditutup admin.');
+      } on PosServiceException catch (e) {
+        if (mounted) _message(e.message);
+      }
+    },
     onExport: _exportAdminReport,
   );
 
@@ -2421,7 +2551,24 @@ class _PosShellState extends State<PosShell> {
                           '${sale.method.toUpperCase()}${sale.voided ? ' · VOID' : ''} · '
                           '${sale.items.map((item) => '${item.name} × ${item.quantity}').join(', ')}',
                         ),
-                        trailing: Text(money(sale.total)),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(money(sale.total)),
+                            if (!sale.voided && sale.id != null)
+                              IconButton(
+                                tooltip: 'Void transaksi',
+                                onPressed: () async {
+                                  await _voidSale(sale, returnToAdmin: true);
+                                  if (dialogContext.mounted) {
+                                    Navigator.pop(dialogContext);
+                                    _showAdminTransactions();
+                                  }
+                                },
+                                icon: const Icon(Icons.block_outlined),
+                              ),
+                          ],
+                        ),
                       ),
                   ],
                 ),
@@ -2448,7 +2595,9 @@ class _PosShellState extends State<PosShell> {
       ..writeln('Cash,${adminReport.cashTotal}')
       ..writeln('QRIS,${adminReport.qrisTotal}')
       ..writeln()
-      ..writeln('Kasir,Status,Modal Awal,Tambah Cash,Cash Seharusnya,Uang Fisik,Selisih');
+      ..writeln(
+        'Kasir,Status,Modal Awal,Tambah Cash,Cash Seharusnya,Uang Fisik,Selisih',
+      );
     for (final s in adminReport.shifts) {
       buffer.writeln(
         '"${s.cashier.replaceAll('"', '""')}",${s.status},${s.openingCash},'
@@ -2519,6 +2668,27 @@ class _PosShellState extends State<PosShell> {
         obscureText: obscure,
         enabled: enabled,
         keyboardType: number ? TextInputType.number : TextInputType.text,
+        inputFormatters: number
+            ? [
+                TextInputFormatter.withFunction((oldValue, newValue) {
+                  final digits = newValue.text.replaceAll(
+                    RegExp(r'[^0-9]'),
+                    '',
+                  );
+                  if (digits.isEmpty) return TextEditingValue.empty;
+                  final formatted = digits.replaceAllMapped(
+                    RegExp(r'\B(?=(\d{3})+(?!\d))'),
+                    (_) => '.',
+                  );
+                  return TextEditingValue(
+                    text: formatted,
+                    selection: TextSelection.collapsed(
+                      offset: formatted.length,
+                    ),
+                  );
+                }),
+              ]
+            : null,
         onChanged: onChanged,
         onSubmitted: onSubmitted,
         decoration: InputDecoration(hintText: hint),
@@ -2526,19 +2696,16 @@ class _PosShellState extends State<PosShell> {
     ],
   );
 
-  Widget _primaryButton(
-    String label,
-    IconData icon,
-    VoidCallback? onPressed,
-  ) => SizedBox(
-    width: double.infinity,
-    height: 46,
-    child: FilledButton.icon(
-      onPressed: onPressed,
-      icon: Icon(icon, size: 18),
-      label: Text(label),
-    ),
-  );
+  Widget _primaryButton(String label, IconData icon, VoidCallback? onPressed) =>
+      SizedBox(
+        width: double.infinity,
+        height: 46,
+        child: FilledButton.icon(
+          onPressed: onPressed,
+          icon: Icon(icon, size: 18),
+          label: Text(label),
+        ),
+      );
 
   Widget _centerCard({required double width, required Widget child}) => Center(
     child: SingleChildScrollView(
@@ -2590,7 +2757,7 @@ class _PosShellState extends State<PosShell> {
         ),
       );
 
-  void _message(String message) => ScaffoldMessenger.of(
-    context,
-  ).showSnackBar(SnackBar(content: Text(message)));
+  void _message(String message) =>
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
 }

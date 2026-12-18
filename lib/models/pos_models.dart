@@ -38,7 +38,7 @@ class CustomerItem {
 
 class OrderLine {
   OrderLine(this.menu, this.qty, {this.note = '', this.type = 'dine_in'});
-  final MenuItem menu;
+  MenuItem menu;
   int qty;
   String note;
   String type;
@@ -87,7 +87,8 @@ class Sale {
   });
 
   factory Sale.fromMap(Map<String, dynamic> map) {
-    final rawItems = (map['items'] as List<dynamic>?) ??
+    final rawItems =
+        (map['items'] as List<dynamic>?) ??
         (map['transaksi_detail'] as List<dynamic>?) ??
         const [];
     final customerData = map['customer'] as Map<String, dynamic>?;
@@ -109,7 +110,8 @@ class Sale {
           .toList(growable: false),
       cashReceived: (map['uang_diterima'] as num?)?.toInt() ?? 0,
       changeAmount: (map['kembalian'] as num?)?.toInt() ?? 0,
-      createdAt: DateTime.tryParse(map['dibuat_pada'] as String? ?? '')?.toLocal(),
+      createdAt: DateTime.tryParse(map['dibuat_pada'] as String? ?? '')
+          ?.toLocal(),
       voided: status == 'void',
       voidReason: map['alasan_void'] as String?,
     );
@@ -180,7 +182,8 @@ class ShiftData {
     openedAt:
         DateTime.tryParse(map['dibuka_pada'] as String? ?? '')?.toLocal() ??
         DateTime.now(),
-    closedAt: DateTime.tryParse(map['ditutup_pada'] as String? ?? '')?.toLocal(),
+    closedAt: DateTime.tryParse(map['ditutup_pada'] as String? ?? '')
+        ?.toLocal(),
   );
 
   final int id;
@@ -209,6 +212,7 @@ class OpenShiftState {
 
 class AdminShiftSummary {
   const AdminShiftSummary({
+    required this.id,
     required this.cashier,
     required this.status,
     required this.openingCash,
@@ -218,6 +222,7 @@ class AdminShiftSummary {
     required this.difference,
   });
 
+  final int id;
   final String cashier;
   final String status;
   final int openingCash;

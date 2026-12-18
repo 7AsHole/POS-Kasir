@@ -61,13 +61,19 @@ CREATE TABLE IF NOT EXISTS public.mutasi_kas (
   id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
   shift_id bigint NOT NULL,
   kasir_id uuid NOT NULL,
-  nominal bigint NOT NULL CHECK (nominal > 0),
+  nominal bigint NOT NULL CHECK (nominal <> 0),
   alasan text NOT NULL CHECK (btrim(alasan) <> ''::text),
   dibuat_pada timestamp with time zone NOT NULL DEFAULT now(),
   CONSTRAINT mutasi_kas_pkey PRIMARY KEY (id),
   CONSTRAINT mutasi_kas_shift_id_fkey FOREIGN KEY (shift_id) REFERENCES public.shift_kasir(id) ON DELETE CASCADE,
   CONSTRAINT mutasi_kas_kasir_id_fkey FOREIGN KEY (kasir_id) REFERENCES public.profiles(id)
 );
+
+-- Keep the signed amount so deposits increase expected cash and withdrawals reduce it.
+ALTER TABLE public.mutasi_kas
+  DROP CONSTRAINT IF EXISTS mutasi_kas_nominal_check;
+ALTER TABLE public.mutasi_kas
+  ADD CONSTRAINT mutasi_kas_nominal_check CHECK (nominal <> 0);
 
 CREATE TABLE IF NOT EXISTS public.transaksi (
   id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
@@ -369,6 +375,65 @@ BEGIN
   VALUES (p_shift_id, v_uid, p_nominal, v_reason)
   RETURNING * INTO v_row;
 
+  RETURN v_row;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.keluar_cash_shift(
+  p_shift_id bigint,
+  p_nominal bigint,
+  p_alasan text
+)
+RETURNS public.mutasi_kas
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_profile public.profiles;
+  v_shift public.shift_kasir;
+  v_reason text := btrim(coalesce(p_alasan, ''));
+  v_balance bigint;
+  v_row public.mutasi_kas;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized: user belum login.';
+  END IF;
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = v_uid;
+  IF NOT FOUND OR NOT v_profile.is_active THEN
+    RAISE EXCEPTION 'Akun tidak aktif.';
+  END IF;
+  IF p_nominal IS NULL OR p_nominal <= 0 THEN
+    RAISE EXCEPTION 'Nominal pengeluaran harus lebih dari 0.';
+  END IF;
+  IF v_reason = '' THEN
+    RAISE EXCEPTION 'Alasan pengeluaran wajib diisi.';
+  END IF;
+
+  SELECT * INTO v_shift FROM public.shift_kasir
+  WHERE id = p_shift_id FOR UPDATE;
+  IF NOT FOUND OR v_shift.status <> 'open' THEN
+    RAISE EXCEPTION 'Shift tidak ditemukan atau sudah ditutup.';
+  END IF;
+  IF v_shift.kasir_id <> v_uid THEN
+    RAISE EXCEPTION 'Tidak berhak mengubah kas shift kasir lain.';
+  END IF;
+
+  SELECT v_shift.modal_awal
+    + coalesce((SELECT sum(total) FROM public.transaksi
+                WHERE shift_id = p_shift_id AND status = 'selesai' AND metode = 'cash'), 0)
+    + coalesce((SELECT sum(nominal) FROM public.mutasi_kas
+                WHERE shift_id = p_shift_id), 0)
+  INTO v_balance;
+  IF p_nominal > v_balance THEN
+    RAISE EXCEPTION 'Pengeluaran melebihi saldo cash yang tersedia.';
+  END IF;
+
+  INSERT INTO public.mutasi_kas (shift_id, kasir_id, nominal, alasan)
+  VALUES (p_shift_id, v_uid, -p_nominal, v_reason)
+  RETURNING * INTO v_row;
   RETURN v_row;
 END;
 $$;
@@ -827,6 +892,7 @@ GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
 REVOKE ALL ON FUNCTION public.buka_shift(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.tambah_cash_shift(bigint, bigint, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.keluar_cash_shift(bigint, bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.tutup_shift(bigint, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.simpan_transaksi(uuid, bigint, bigint, text, bigint, jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.void_transaksi(bigint, text) FROM PUBLIC;
@@ -834,6 +900,7 @@ REVOKE ALL ON FUNCTION public.set_menu_active(bigint, boolean) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.buka_shift(bigint) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.tambah_cash_shift(bigint, bigint, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.keluar_cash_shift(bigint, bigint, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.tutup_shift(bigint, bigint) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.simpan_transaksi(uuid, bigint, bigint, text, bigint, jsonb) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.void_transaksi(bigint, text) TO authenticated;
