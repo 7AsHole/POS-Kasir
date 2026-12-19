@@ -140,6 +140,8 @@ class _PosShellState extends State<PosShell> {
   final printer = FlutterClassicBluetooth();
   final printerDevices = <BtcDevice>[];
   BtcConnection? printerConnection;
+  String? selectedPrinterAddress;
+  String? selectedPrinterName;
   StreamSubscription<BtcConnectionState>? printerStatusSubscription;
   bool printerScanning = false;
   bool printerConnecting = false;
@@ -338,13 +340,13 @@ class _PosShellState extends State<PosShell> {
           throw Exception('Pairing dibatalkan atau gagal.');
         }
       }
-      await printerConnection?.close();
-      printerConnection?.dispose();
+      // A powered-off printer invalidates the native connection ID. Cleanup of
+      // that stale ID can itself throw, so always continue to a fresh connect.
+      await _discardPrinterConnection();
+      selectedPrinterAddress = device.address;
+      selectedPrinterName = device.displayName;
       printerConnection = await printer.connect(address: device.address);
-      await printerStatusSubscription?.cancel();
-      printerStatusSubscription = printerConnection!.stateStream.listen((_) {
-        if (mounted) setState(() {});
-      });
+      _listenToPrinterConnection();
       if (mounted) {
         Navigator.of(context).pop();
         setState(() {});
@@ -355,6 +357,40 @@ class _PosShellState extends State<PosShell> {
     } finally {
       if (mounted) setState(() => printerConnecting = false);
     }
+  }
+
+  Future<void> _discardPrinterConnection() async {
+    await printerStatusSubscription?.cancel();
+    printerStatusSubscription = null;
+    final stale = printerConnection;
+    printerConnection = null;
+    if (stale == null) return;
+    try {
+      await stale.close();
+    } catch (_) {
+      // The plugin may already have forgotten this connection after power loss.
+    } finally {
+      stale.dispose();
+    }
+  }
+
+  void _listenToPrinterConnection() {
+    final connection = printerConnection;
+    if (connection == null) return;
+    printerStatusSubscription = connection.stateStream.listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  Future<BtcConnection?> _reconnectSelectedPrinter() async {
+    final address = selectedPrinterAddress;
+    if (address == null || address.isEmpty) return null;
+    await _discardPrinterConnection();
+    final connection = await printer.connect(address: address);
+    printerConnection = connection;
+    _listenToPrinterConnection();
+    if (mounted) setState(() {});
+    return connection;
   }
 
   Future<void> _showPrinterPicker() async {
@@ -1929,12 +1965,15 @@ class _PosShellState extends State<PosShell> {
     Set<int> boldLines = const {},
     Set<int> centeredLines = const {},
   }) async {
-    final connection = printerConnection;
-    if (connection == null || !connection.isConnected) {
-      _message('Printer belum terhubung. Sambungkan dari Setting.');
-      return;
-    }
     try {
+      var connection = printerConnection;
+      if (connection == null || !connection.isConnected) {
+        connection = await _reconnectSelectedPrinter();
+      }
+      if (connection == null || !connection.isConnected) {
+        _message('Printer terputus. Pilih ulang printer dari Setting.');
+        return;
+      }
       final document = PrintDocument(
         title: 'NotaKu',
         elements: [
@@ -1953,9 +1992,12 @@ class _PosShellState extends State<PosShell> {
         config: PrinterConfig(
           protocol: printerProtocol,
           paperWidthMm: double.tryParse(printerPaperWidthController.text) ?? 80,
-          paperHeightMm: double.tryParse(printerPaperHeightController.text) ?? 100,
-          contentWidthMm: double.tryParse(printerContentWidthController.text) ?? 60,
-          contentHeightMm: double.tryParse(printerContentHeightController.text) ?? 75,
+          paperHeightMm:
+              double.tryParse(printerPaperHeightController.text) ?? 100,
+          contentWidthMm:
+              double.tryParse(printerContentWidthController.text) ?? 60,
+          contentHeightMm:
+              double.tryParse(printerContentHeightController.text) ?? 75,
           directionDegrees: printerDirectionDegrees,
           dotsPerInch: printerDpi,
         ),
@@ -1972,7 +2014,10 @@ class _PosShellState extends State<PosShell> {
         );
       }
     } on PrintEngineException catch (error) {
-      if (mounted) _message('${error.stage.name}: ${error.message}');
+      if (mounted) {
+        final cause = error.cause == null ? '' : ' (${error.cause})';
+        _message('${error.stage.name}: ${error.message}$cause');
+      }
     } catch (error) {
       if (mounted) _message('Gagal mencetak: $error');
     }
@@ -2462,9 +2507,9 @@ class _PosShellState extends State<PosShell> {
                     label: const Text('Cetak Nota'),
                   ),
                   FilledButton.icon(
-                    onPressed: _printReceipt,
-                    icon: const Icon(Icons.print_outlined),
-                    label: const Text('Cetak ulang'),
+                    onPressed: _printKitchen,
+                    icon: const Icon(Icons.restaurant_outlined),
+                    label: const Text('Cetak Dapur'),
                   ),
                 ],
               ),
@@ -3001,7 +3046,8 @@ class _PosShellState extends State<PosShell> {
                       ),
                     ],
                     onChanged: (value) {
-                      if (value != null) setState(() => printerProtocol = value);
+                      if (value != null)
+                        setState(() => printerProtocol = value);
                     },
                   ),
                   const SizedBox(height: 8),
@@ -3011,7 +3057,10 @@ class _PosShellState extends State<PosShell> {
                       labelText: 'DPI printer (untuk gambar / TSPL)',
                     ),
                     items: const [
-                      DropdownMenuItem<int?>(value: null, child: Text('Pilih DPI')),
+                      DropdownMenuItem<int?>(
+                        value: null,
+                        child: Text('Pilih DPI'),
+                      ),
                       DropdownMenuItem(value: 203, child: Text('203 DPI')),
                       DropdownMenuItem(value: 300, child: Text('300 DPI')),
                       DropdownMenuItem(value: 600, child: Text('600 DPI')),
@@ -3047,9 +3096,7 @@ class _PosShellState extends State<PosShell> {
                   const SizedBox(height: 8),
                   DropdownButtonFormField<int>(
                     initialValue: printerDirectionDegrees,
-                    decoration: const InputDecoration(
-                      labelText: 'Arah cetak',
-                    ),
+                    decoration: const InputDecoration(labelText: 'Arah cetak'),
                     items: const [
                       DropdownMenuItem(value: 0, child: Text('0°')),
                       DropdownMenuItem(value: 180, child: Text('180°')),
@@ -3087,9 +3134,7 @@ class _PosShellState extends State<PosShell> {
                     'Putuskan printer',
                     Icons.bluetooth_disabled,
                     () async {
-                      await printerConnection?.close();
-                      printerConnection?.dispose();
-                      printerConnection = null;
+                      await _discardPrinterConnection();
                       if (mounted) setState(() {});
                       if (mounted) _message('Printer diputus.');
                     },
@@ -3098,17 +3143,10 @@ class _PosShellState extends State<PosShell> {
               ],
             ),
             const SizedBox(height: 12),
-            _settingsSection(
-              title: 'Akun & shift',
-              icon: Icons.manage_accounts_outlined,
-              initiallyExpanded: true,
-              children: [
-                _wideOutline(
-                  'Logout / tutup shift',
-                  Icons.logout,
-                  _showLogoutOptions,
-                ),
-              ],
+            _wideOutline(
+              'Logout / tutup shift',
+              Icons.logout,
+              _showLogoutOptions,
             ),
             const SizedBox(height: 8),
             _wideOutline(
@@ -3497,10 +3535,7 @@ class _PosShellState extends State<PosShell> {
         leading: Icon(icon, size: 18, color: blueDark),
         title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
         subtitle: subtitle == null ? null : Text(subtitle),
-        children: [
-          const SizedBox(height: 8),
-          ...children,
-        ],
+        children: [const SizedBox(height: 8), ...children],
       ),
     ),
   );

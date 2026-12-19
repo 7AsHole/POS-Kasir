@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -25,34 +26,59 @@ void main() {
       );
 
       expect(bytes.sublist(0, 2), [0x1b, 0x40]);
+      expect(bytes.sublist(2, 6), [0x1d, 0x4c, 12, 0]);
       expect(bytes, containsAllInOrder([0x1b, 0x61, 1, 0x1b, 0x45, 1]));
       expect(bytes, containsAllInOrder([0x1d, 0x56, 0]));
     });
 
-    test('TSPL requires a configured DPI and emits a print job', () {
-      expect(
-        () => TsplCommandGenerator().generate(document, const PrinterConfig()),
-        throwsStateError,
-      );
+    test(
+      'TSPL prints text without DPI and requires DPI for physical dimensions',
+      () {
+        final textOnly = TsplCommandGenerator().generate(
+          document,
+          const PrinterConfig(),
+        );
+        expect(String.fromCharCodes(textOnly), contains('TEXT 12,0'));
+        expect(
+          () => TsplCommandGenerator().generate(
+            PrintDocument(
+              title: 'image',
+              elements: [PrintImage(Uint8List(0), widthMm: 10, heightMm: 10)],
+            ),
+            const PrinterConfig(),
+          ),
+          throwsStateError,
+        );
 
-      final bytes = TsplCommandGenerator().generate(
-        document,
-        const PrinterConfig(protocol: PrinterProtocol.tspl, dotsPerInch: 203),
-      );
-      final commands = String.fromCharCodes(bytes);
-      expect(commands, contains('SIZE 80.0 mm, 100.0 mm'));
-      expect(commands, contains('TEXT 0,0'));
-      expect(commands, contains('PRINT 1,1'));
+        final bytes = TsplCommandGenerator().generate(
+          document,
+          const PrinterConfig(protocol: PrinterProtocol.tspl),
+        );
+        final commands = String.fromCharCodes(bytes);
+        expect(commands, contains('SIZE 80.0 mm, 100.0 mm'));
+        expect(commands, contains('TEXT 12,0'));
+        expect(commands, contains('PRINT 1,1'));
 
-      final stacked = TsplCommandGenerator().generate(
-        const PrintDocument(
-          title: 'stacked',
-          elements: [PrintText('first'), PrintText('second')],
-        ),
-        const PrinterConfig(protocol: PrinterProtocol.tspl, dotsPerInch: 203),
-      );
-      expect(String.fromCharCodes(stacked), contains('TEXT 0,40'));
-    });
+        final stacked = TsplCommandGenerator().generate(
+          const PrintDocument(
+            title: 'stacked',
+            elements: [PrintText('first'), PrintText('second')],
+          ),
+          const PrinterConfig(protocol: PrinterProtocol.tspl),
+        );
+        expect(String.fromCharCodes(stacked), contains('TEXT 12,40'));
+
+        final unicode = TsplCommandGenerator().generate(
+          const PrintDocument(
+            title: 'unicode',
+            elements: [PrintText('Kopi café')],
+          ),
+          const PrinterConfig(protocol: PrinterProtocol.tspl),
+        );
+        expect(utf8.decode(unicode), contains('CODEPAGE UTF-8'));
+        expect(utf8.decode(unicode), contains('Kopi café'));
+      },
+    );
 
     test('raw mode accepts text and rejects image commands', () {
       final bytes = RawTextCommandGenerator().generate(

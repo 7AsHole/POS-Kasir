@@ -90,6 +90,8 @@ class PrinterConfig {
     this.contentWidthMm = 60,
     this.contentHeightMm = 75,
     this.directionDegrees = 0,
+    this.tsplLineSpacingDots = 40,
+    this.leftMarginDots = 12,
     this.dotsPerInch,
     this.printDensity,
     this.cutPaper = true,
@@ -102,14 +104,20 @@ class PrinterConfig {
   final double contentWidthMm;
   final double contentHeightMm;
   final int directionDegrees;
+  final int tsplLineSpacingDots;
+  final int leftMarginDots;
+
   final int? dotsPerInch;
   final int? printDensity;
   final bool cutPaper;
 
   int dotsForMm(double millimeters) {
+    if (millimeters == 0) return 0;
     final dpi = dotsPerInch;
     if (dpi == null || dpi <= 0) {
-      throw StateError('Atur DPI printer sebelum mencetak gambar atau TSPL.');
+      throw StateError(
+        'Atur DPI printer sebelum memakai ukuran dalam milimeter.',
+      );
     }
     return (millimeters * dpi / 25.4).round();
   }

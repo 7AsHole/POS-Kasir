@@ -12,7 +12,15 @@ abstract interface class PrinterCommandGenerator {
 class EscPosCommandGenerator implements PrinterCommandGenerator {
   @override
   Uint8List generate(PrintDocument document, PrinterConfig config) {
-    final output = <int>[0x1b, 0x40];
+    final margin = config.leftMarginDots.clamp(0, 65535);
+    final output = <int>[
+      0x1b,
+      0x40,
+      0x1d,
+      0x4c,
+      margin & 0xff,
+      (margin >> 8) & 0xff,
+    ];
     for (final element in document.elements) {
       switch (element) {
         case PrintText(
@@ -176,28 +184,33 @@ class TsplCommandGenerator implements PrinterCommandGenerator {
       throw const FormatException('TSPL mendukung arah 0 atau 180 derajat.');
     }
     final output = BytesBuilder(copy: false);
-    void addCommand(String value) => output.add(ascii.encode(value));
+    void addCommand(String value) => output.add(utf8.encode(value));
     addCommand(
       'SIZE ${config.paperWidthMm} mm, ${config.paperHeightMm} mm\r\n',
     );
     addCommand('GAP 0 mm, 0 mm\r\n');
-    addCommand('DIRECTION ${config.directionDegrees == 0 ? 0 : 1}\r\nCLS\r\n');
-    var cursorYmm = 0.0;
+    addCommand(
+      'DIRECTION ${config.directionDegrees == 0 ? 0 : 1}\r\n'
+      'CODEPAGE UTF-8\r\nCLS\r\n',
+    );
+    var cursorYDots = 0;
 
     for (final element in document.elements) {
       switch (element) {
         case PrintText text:
-          final x = config.dotsForMm(text.xMm);
-          final yMm = text.yMm > 0 ? text.yMm : cursorYmm;
-          final y = config.dotsForMm(yMm);
+          final x = config.dotsForMm(text.xMm) + config.leftMarginDots;
+          final y = text.yMm > 0
+              ? config.dotsForMm(text.yMm)
+              : cursorYDots;
           final scale = text.scale.clamp(1, 8);
           final escaped = text.text.replaceAll('"', '\\"');
           addCommand('TEXT $x,$y,"0",0,$scale,$scale,"$escaped"\r\n');
-          cursorYmm = yMm + (5.0 * scale);
+          cursorYDots = y + (config.tsplLineSpacingDots * scale);
         case PrintImage image:
-          final x = config.dotsForMm(image.xMm);
-          final yMm = image.yMm > 0 ? image.yMm : cursorYmm;
-          final y = config.dotsForMm(yMm);
+          final x = config.dotsForMm(image.xMm) + config.leftMarginDots;
+          final y = image.yMm > 0
+              ? config.dotsForMm(image.yMm)
+              : cursorYDots;
           final width = config.dotsForMm(image.widthMm);
           final height = config.dotsForMm(image.heightMm);
           final data = _monochrome(image.bytes, width, height);
@@ -205,23 +218,23 @@ class TsplCommandGenerator implements PrinterCommandGenerator {
           addCommand('BITMAP $x,$y,$rowBytes,$height,0,');
           output.add(data);
           addCommand('\r\n');
-          cursorYmm = yMm + image.heightMm + 2;
+          cursorYDots = y + height + config.tsplLineSpacingDots;
         case PrintQrCode qr:
-          final x = config.dotsForMm(qr.xMm);
-          final yMm = qr.yMm > 0 ? qr.yMm : cursorYmm;
-          final y = config.dotsForMm(yMm);
+          final x = config.dotsForMm(qr.xMm) + config.leftMarginDots;
+          final y = qr.yMm > 0 ? config.dotsForMm(qr.yMm) : cursorYDots;
           final size = qr.size.clamp(1, 16);
           final escaped = qr.data.replaceAll('"', '\\"');
           addCommand('QRCODE $x,$y,L,$size,A,0,M2,S7,"$escaped"\r\n');
-          cursorYmm = yMm + (size * 5.0) + 2;
+          cursorYDots = y + (size * 5) + config.tsplLineSpacingDots;
         case PrintBarcode barcode:
-          final x = config.dotsForMm(barcode.xMm);
-          final yMm = barcode.yMm > 0 ? barcode.yMm : cursorYmm;
-          final y = config.dotsForMm(yMm);
+          final x = config.dotsForMm(barcode.xMm) + config.leftMarginDots;
+          final y = barcode.yMm > 0
+              ? config.dotsForMm(barcode.yMm)
+              : cursorYDots;
           final height = config.dotsForMm(barcode.heightMm);
           final escaped = barcode.data.replaceAll('"', '\\"');
           addCommand('BARCODE $x,$y,"128",$height,1,0,2,2,"$escaped"\r\n');
-          cursorYmm = yMm + barcode.heightMm + 2;
+          cursorYDots = y + height + config.tsplLineSpacingDots;
         case PrintPdfPage():
           throw const FormatException(
             'PDF harus dirender sebelum membuat perintah printer.',
