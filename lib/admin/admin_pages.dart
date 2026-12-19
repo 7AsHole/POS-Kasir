@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 
 import '../models/menu_item.dart';
 import '../models/pos_models.dart';
+import '../utils/image_compressor.dart';
 import '../utils/number_input_formatter.dart';
 
 const _blue = Color(0xFF4E83B5);
@@ -160,8 +161,8 @@ class _AdminPagesState extends State<AdminPages> {
           final physical = int.tryParse(
             physicalController.text.replaceAll('.', '').trim(),
           );
-          final difference = (physical ?? shift.expectedCash) -
-              shift.expectedCash;
+          final difference =
+              (physical ?? shift.expectedCash) - shift.expectedCash;
           final needsNote = physical != null && difference != 0;
           return AlertDialog(
             backgroundColor: Colors.white,
@@ -213,14 +214,15 @@ class _AdminPagesState extends State<AdminPages> {
                 child: const Text('Batal'),
               ),
               FilledButton(
-                onPressed: physical == null ||
+                onPressed:
+                    physical == null ||
                         physical < 0 ||
                         (needsNote && noteController.text.trim().isEmpty)
                     ? null
-                    : () => Navigator.pop(
-                        dialogContext,
-                        (physical, noteController.text.trim()),
-                      ),
+                    : () => Navigator.pop(dialogContext, (
+                        physical,
+                        noteController.text.trim(),
+                      )),
                 child: const Text('Konfirmasi'),
               ),
             ],
@@ -717,13 +719,22 @@ class _MenuManagementState extends State<_MenuManagement> {
         bytes = await picked.readAsBytes();
         fileName = picked.name;
       }
-      if (bytes.lengthInBytes > 2 * 1024 * 1024) {
+      final originalSize = bytes.lengthInBytes;
+      if (originalSize > maxMenuImageBytes) {
+        bytes = await compute(compressMenuImage, bytes);
+        fileName = '${fileName.replaceFirst(RegExp(r'\.[^.]*$'), '')}.jpg';
         if (mounted) {
+          final originalMb = (originalSize / (1024 * 1024)).toStringAsFixed(1);
+          final compressedMb = (bytes.lengthInBytes / (1024 * 1024))
+              .toStringAsFixed(1);
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Gambar maksimal 2 MB.')),
+            SnackBar(
+              content: Text(
+                'Gambar otomatis dikompres: $originalMb MB → $compressedMb MB.',
+              ),
+            ),
           );
         }
-        return;
       }
       final url = await widget.onUploadImage(bytes, fileName);
       if (url != null && mounted) {
@@ -1045,6 +1056,39 @@ class _CashierManagement extends StatelessWidget {
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 760;
         final formWidth = compact ? constraints.maxWidth : 300.0;
+        final cashierHeader = _header(['Nama', 'Username', 'Status', 'Aksi']);
+        final cashierRows = [
+          for (final cashier in cashiers) _cashierRow(context, cashier),
+        ];
+        final cashierTable = SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: compact ? 600 : constraints.maxWidth - formWidth - 36,
+            child: Column(
+              children: [
+                cashierHeader,
+                if (cashiers.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text(
+                      'Belum ada akun kasir.',
+                      style: TextStyle(color: _muted),
+                    ),
+                  )
+                else if (compact)
+                  ...cashierRows
+                else
+                  Expanded(
+                    child: ListView.builder(
+                      primary: false,
+                      itemCount: cashiers.length,
+                      itemBuilder: (context, index) => cashierRows[index],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
         final cashierList = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1053,28 +1097,7 @@ class _CashierManagement extends StatelessWidget {
               style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
             ),
             const SizedBox(height: 14),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SizedBox(
-                width: compact ? 600 : constraints.maxWidth - formWidth - 36,
-                child: Column(
-                  children: [
-                    _header(['Nama', 'Username', 'Status', 'Aksi']),
-                    if (cashiers.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.all(16),
-                        child: Text(
-                          'Belum ada akun kasir.',
-                          style: TextStyle(color: _muted),
-                        ),
-                      )
-                    else
-                      for (final cashier in cashiers)
-                        _cashierRow(context, cashier),
-                  ],
-                ),
-              ),
-            ),
+            if (compact) cashierTable else Expanded(child: cashierTable),
             const SizedBox(height: 8),
             const Text(
               'Kelola: ubah username, reset password, aktifkan / nonaktifkan',
@@ -1082,9 +1105,10 @@ class _CashierManagement extends StatelessWidget {
             ),
           ],
         );
+        final registerFormContent = _RegisterCashier(onRegister: onRegister);
         final registerForm = SizedBox(
           width: formWidth,
-          child: _RegisterCashier(onRegister: onRegister),
+          child: registerFormContent,
         );
 
         if (compact) {
@@ -1106,7 +1130,11 @@ class _CashierManagement extends StatelessWidget {
           children: [
             Expanded(child: cashierList),
             const SizedBox(width: 18),
-            registerForm,
+            SizedBox(
+              width: formWidth,
+              height: constraints.maxHeight,
+              child: SingleChildScrollView(child: registerFormContent),
+            ),
           ],
         );
       },

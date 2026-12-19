@@ -1,16 +1,22 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_classic_bluetooth/flutter_classic_bluetooth.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 import 'package:pos_kasir_stevanfleming/admin/admin_pages.dart';
+import 'package:printing/printing.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'models/menu_item.dart';
 import 'models/pos_models.dart';
+import 'printing_engine/print_engine.dart';
+import 'printing_engine/print_models.dart';
+import 'printing_engine/printer_transport.dart';
 import 'services/pos_supabase_service.dart';
 import 'utils/number_input_formatter.dart';
 
@@ -137,6 +143,17 @@ class _PosShellState extends State<PosShell> {
   StreamSubscription<BtcConnectionState>? printerStatusSubscription;
   bool printerScanning = false;
   bool printerConnecting = false;
+  String printMethod = kIsWeb ? 'system' : 'bluetooth';
+  PrinterProtocol printerProtocol = PrinterProtocol.escPos;
+  int? printerDpi;
+  int printerDirectionDegrees = 0;
+  Uint8List? lastPrinterCommandBytes;
+  PrinterProtocol? lastPrinterProtocol;
+  final printerPaperWidthController = TextEditingController(text: '80');
+  final printerPaperHeightController = TextEditingController(text: '100');
+  final printerContentWidthController = TextEditingController(text: '60');
+  final printerContentHeightController = TextEditingController(text: '75');
+  final thermalPrintEngine = ThermalPrintEngine();
   bool get printerConnected => printerConnection?.isConnected ?? false;
   late final PosSupabaseService _service = PosSupabaseService(
     configured: isSupabaseConfigured,
@@ -263,6 +280,10 @@ class _PosShellState extends State<PosShell> {
   void dispose() {
     printerStatusSubscription?.cancel();
     printerConnection?.dispose();
+    printerPaperWidthController.dispose();
+    printerPaperHeightController.dispose();
+    printerContentWidthController.dispose();
+    printerContentHeightController.dispose();
     username.dispose();
     password.dispose();
     openingController.dispose();
@@ -723,62 +744,133 @@ class _PosShellState extends State<PosShell> {
 
   Widget _workspace({required Widget body, required int active}) => Scaffold(
     body: SafeArea(
-      child: Column(
-        children: [
-          _cashierHeader(),
-          Expanded(
-            child: Row(
-              children: [
-                _navRail(active: active),
-                Expanded(child: body),
-              ],
-            ),
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact = constraints.maxWidth < 700;
+          return Column(
+            children: [
+              _cashierHeader(compact: compact),
+              Expanded(
+                child: compact
+                    ? body
+                    : Row(
+                        children: [
+                          _navRail(active: active),
+                          Expanded(child: body),
+                        ],
+                      ),
+              ),
+              if (compact)
+                NavigationBar(
+                  height: 66,
+                  selectedIndex: active,
+                  onDestinationSelected: (index) {
+                    switch (index) {
+                      case 0:
+                        setState(() => page = PosPage.dashboard);
+                      case 1:
+                        setState(() => page = PosPage.kasirMenus);
+                      case 2:
+                        setState(() => page = PosPage.history);
+                      case 3:
+                        _requestCloseShift();
+                    }
+                  },
+                  destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.point_of_sale_outlined),
+                      label: 'Transaksi',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.restaurant_menu_outlined),
+                      label: 'Menu',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.receipt_long_outlined),
+                      label: 'Riwayat',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.lock_outline),
+                      label: 'Tutup shift',
+                    ),
+                  ],
+                ),
+            ],
+          );
+        },
       ),
     ),
   );
 
-  Widget _cashierHeader() => Container(
-    height: 62,
+  Widget _cashierHeader({bool compact = false}) => Container(
+    height: compact ? 54 : 62,
     padding: const EdgeInsets.symmetric(horizontal: 20),
     decoration: const BoxDecoration(
       color: Colors.white,
       border: Border(bottom: BorderSide(color: line)),
     ),
-    child: Row(
-      children: [
-        Image.asset(
-          'assets/branding/notaku_mark.png',
-          width: 36,
-          height: 36,
-          fit: BoxFit.contain,
-          semanticLabel: 'Logo NotaKu',
-        ),
-        const SizedBox(width: 8),
-        const Text(
-          'NotaKu POS Kasir',
-          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
-        ),
-        const Spacer(),
-        Text(
-          '$staffName  ·  $today  ·  Antrian $queue',
-          style: const TextStyle(color: muted),
-        ),
-        const SizedBox(width: 18),
-        OutlinedButton.icon(
-          onPressed: _chooseCustomer,
-          icon: const Icon(Icons.person_outline, size: 17),
-          label: Text(customer.isEmpty ? 'Nama customer' : customer),
-        ),
-        const SizedBox(width: 9),
-        OutlinedButton.icon(
-          onPressed: () => setState(() => page = PosPage.settings),
-          icon: const Icon(Icons.settings_outlined, size: 17),
-          label: const Text('Setting'),
-        ),
-      ],
-    ),
+    child: compact
+        ? Row(
+            children: [
+              Image.asset(
+                'assets/branding/notaku_mark.png',
+                width: 30,
+                height: 30,
+                fit: BoxFit.contain,
+                semanticLabel: 'Logo NotaKu',
+              ),
+              const SizedBox(width: 7),
+              const Text(
+                'NotaKu',
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
+              ),
+              const Spacer(),
+              Text('#$queue', style: const TextStyle(color: muted)),
+              IconButton(
+                tooltip: customer.isEmpty ? 'Pilih customer' : customer,
+                onPressed: _chooseCustomer,
+                icon: const Icon(Icons.person_outline),
+              ),
+              IconButton(
+                tooltip: 'Setting',
+                onPressed: () => setState(() => page = PosPage.settings),
+                icon: const Icon(Icons.settings_outlined),
+              ),
+            ],
+          )
+        : Row(
+            children: [
+              Image.asset(
+                'assets/branding/notaku_mark.png',
+                width: 36,
+                height: 36,
+                fit: BoxFit.contain,
+                semanticLabel: 'Logo NotaKu',
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'NotaKu POS Kasir',
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+              ),
+              const Spacer(),
+              Text(
+                '$staffName  ·  $today  ·  Antrian $queue',
+                style: const TextStyle(color: muted),
+              ),
+              const SizedBox(width: 18),
+              OutlinedButton.icon(
+                onPressed: _chooseCustomer,
+                icon: const Icon(Icons.person_outline, size: 17),
+                label: Text(customer.isEmpty ? 'Nama customer' : customer),
+              ),
+              const SizedBox(width: 9),
+              OutlinedButton.icon(
+                onPressed: () => setState(() => page = PosPage.settings),
+                icon: const Icon(Icons.settings_outlined, size: 17),
+                label: const Text('Setting'),
+              ),
+            ],
+          ),
   );
 
   Widget _navRail({required int active}) => Container(
@@ -1843,20 +1935,108 @@ class _PosShellState extends State<PosShell> {
       return;
     }
     try {
-      final bytes = <int>[0x1b, 0x40]; // Initialize printer.
-      for (var i = 0; i < lines.length; i++) {
-        bytes.addAll([0x1b, 0x61, centeredLines.contains(i) ? 1 : 0]);
-        bytes.addAll([0x1b, 0x45, boldLines.contains(i) ? 1 : 0]);
-        bytes.addAll(utf8.encode(lines[i]));
-        bytes.add(0x0a);
+      final document = PrintDocument(
+        title: 'NotaKu',
+        elements: [
+          for (var index = 0; index < lines.length; index++)
+            PrintText(
+              lines[index],
+              alignment: centeredLines.contains(index)
+                  ? PrintAlignment.center
+                  : PrintAlignment.left,
+              bold: boldLines.contains(index),
+            ),
+        ],
+      );
+      final result = await thermalPrintEngine.print(
+        document: document,
+        config: PrinterConfig(
+          protocol: printerProtocol,
+          paperWidthMm: double.tryParse(printerPaperWidthController.text) ?? 80,
+          paperHeightMm: double.tryParse(printerPaperHeightController.text) ?? 100,
+          contentWidthMm: double.tryParse(printerContentWidthController.text) ?? 60,
+          contentHeightMm: double.tryParse(printerContentHeightController.text) ?? 75,
+          directionDegrees: printerDirectionDegrees,
+          dotsPerInch: printerDpi,
+        ),
+        transport: BluetoothClassicPrinterTransport(connection),
+      );
+      if (mounted) {
+        setState(() {
+          lastPrinterCommandBytes = result.commandBytes;
+          lastPrinterProtocol = printerProtocol;
+        });
+        _message(
+          'Data ${result.byteLength} byte dikirim. '
+          'Status hasil cetak belum terverifikasi oleh printer.',
+        );
       }
-      bytes.addAll([0x1b, 0x64, 3, 0x1d, 0x56, 0]); // Feed and cut.
-      await connection.output.writeBytes(bytes);
-      await connection.output.allSent;
-      if (mounted) _message('Struk berhasil dikirim ke printer.');
-    } catch (e) {
-      if (mounted) _message('Gagal mencetak: $e');
+    } on PrintEngineException catch (error) {
+      if (mounted) _message('${error.stage.name}: ${error.message}');
+    } catch (error) {
+      if (mounted) _message('Gagal mencetak: $error');
     }
+  }
+
+  Future<void> _printSystemTicket(String title, List<String> lines) async {
+    try {
+      final document = pw.Document();
+      document.addPage(
+        pw.MultiPage(
+          pageFormat: PdfPageFormat(
+            80 * PdfPageFormat.mm,
+            200 * PdfPageFormat.mm,
+            marginAll: 4 * PdfPageFormat.mm,
+          ),
+          build: (context) => [
+            for (var index = 0; index < lines.length; index++)
+              pw.Align(
+                alignment: pw.Alignment.centerLeft,
+                child: pw.Text(
+                  lines[index],
+                  textAlign: index == 0
+                      ? pw.TextAlign.center
+                      : pw.TextAlign.left,
+                  style: pw.TextStyle(
+                    fontSize: 9,
+                    fontWeight: index == 0
+                        ? pw.FontWeight.bold
+                        : pw.FontWeight.normal,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+      final printed = await Printing.layoutPdf(
+        name: 'NotaKu-$title',
+        onLayout: (_) => document.save(),
+      );
+      if (printed && mounted) _message('Dokumen dikirim ke dialog printer.');
+    } catch (e) {
+      if (mounted) _message('Gagal membuka cetak sistem: $e');
+    }
+  }
+
+  Future<void> _outputTicket(
+    String title,
+    List<String> lines, {
+    Set<int> boldLines = const {},
+    Set<int> centeredLines = const {},
+  }) async {
+    if (printMethod == 'system') {
+      await _printSystemTicket(title, lines);
+      return;
+    }
+    if (printMethod == 'bluetooth' && !printerConnected) {
+      _message('Printer Bluetooth belum tersambung. Pilih printer di Setting.');
+      return;
+    }
+    await _sendPrinterTicket(
+      lines,
+      boldLines: boldLines,
+      centeredLines: centeredLines,
+    );
   }
 
   Future<void> _showTicketPreview(
@@ -1866,6 +2046,7 @@ class _PosShellState extends State<PosShell> {
     Set<int> centeredLines = const {},
   }) async {
     final connected = printerConnected;
+    final canPrint = printMethod == 'system' || connected;
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1877,10 +2058,12 @@ class _PosShellState extends State<PosShell> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!connected) ...[
-                const Text(
-                  'Printer belum tersambung. Ini hanya preview; dokumen belum tercetak.',
-                  style: TextStyle(
+              if (!canPrint || printMethod == 'system') ...[
+                Text(
+                  printMethod == 'system'
+                      ? 'Cetak akan memakai dialog printer sistem. Pilih printer, atau simpan sebagai PDF.'
+                      : 'Printer belum tersambung. Ini hanya preview; dokumen belum tercetak.',
+                  style: const TextStyle(
                     color: Color(0xFF9A5B00),
                     fontWeight: FontWeight.w600,
                   ),
@@ -1911,18 +2094,21 @@ class _PosShellState extends State<PosShell> {
             onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Tutup'),
           ),
-          if (connected)
+          if (canPrint)
             FilledButton.icon(
               onPressed: () async {
                 Navigator.pop(dialogContext);
-                await _sendPrinterTicket(
+                await _outputTicket(
+                  title,
                   lines,
                   boldLines: boldLines,
                   centeredLines: centeredLines,
                 );
               },
               icon: const Icon(Icons.print_outlined),
-              label: const Text('Cetak'),
+              label: Text(
+                printMethod == 'system' ? 'Cetak / Simpan PDF' : 'Cetak',
+              ),
             ),
         ],
       ),
@@ -1947,7 +2133,7 @@ class _PosShellState extends State<PosShell> {
         if (item.note.isNotEmpty) '   Note: ${item.note}',
       ],
     ];
-    if (!printerConnected) {
+    if (printMethod == 'bluetooth' && !printerConnected) {
       await _showTicketPreview(
         'Preview Tiket Dapur',
         lines,
@@ -1956,7 +2142,12 @@ class _PosShellState extends State<PosShell> {
       );
       return;
     }
-    await _sendPrinterTicket(lines, boldLines: {0, 1}, centeredLines: {0});
+    await _outputTicket(
+      'Tiket-Dapur-${sale.number}',
+      lines,
+      boldLines: {0, 1},
+      centeredLines: {0},
+    );
   }
 
   Future<void> _previewReceipt() async {
@@ -2023,7 +2214,8 @@ class _PosShellState extends State<PosShell> {
     final totalLineIndex = lines.indexWhere(
       (line) => line.startsWith('TOTAL:'),
     );
-    await _sendPrinterTicket(
+    await _outputTicket(
+      'Nota-${sale.number}',
       lines,
       boldLines: {0, totalLineIndex},
       centeredLines: {0},
@@ -2031,10 +2223,56 @@ class _PosShellState extends State<PosShell> {
   }
 
   Future<void> _printTest() async {
-    await _sendPrinterTicket(
+    await _outputTicket(
+      'Tes-Cetak',
       ['TES CETAK', 'NotaKu POS Kasir', today],
       boldLines: {0},
       centeredLines: {0},
+    );
+  }
+
+  Future<void> _showPrintDebug() async {
+    final bytes = lastPrinterCommandBytes;
+    if (bytes == null) {
+      _message('Belum ada perintah cetak yang dibuat.');
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Perintah cetak terakhir'),
+        content: SizedBox(
+          width: 520,
+          height: 420,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Protocol: ${lastPrinterProtocol?.name ?? printerProtocol.name} '
+                '· ${bytes.length} byte',
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    rawBytesHex(bytes),
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Tutup'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -2511,11 +2749,7 @@ class _PosShellState extends State<PosShell> {
                   ),
                 ),
               const SizedBox(height: 8),
-              _summaryRow(
-                'Selisih',
-                money(difference),
-                bold: true,
-              ),
+              _summaryRow('Selisih', money(difference), bold: true),
               if (needsDifferenceNote) ...[
                 const SizedBox(height: 12),
                 _field(
@@ -2549,9 +2783,12 @@ class _PosShellState extends State<PosShell> {
                   ),
                   const Spacer(),
                   FilledButton(
-                    onPressed: physical == null ||
+                    onPressed:
+                        physical == null ||
                             (needsDifferenceNote &&
-                                shiftDifferenceNoteController.text.trim().isEmpty)
+                                shiftDifferenceNoteController.text
+                                    .trim()
+                                    .isEmpty)
                         ? null
                         : () => _confirmCloseShiftDialog(physical),
                     child: const Text('Konfirmasi tutup'),
@@ -2640,6 +2877,49 @@ class _PosShellState extends State<PosShell> {
     );
   }
 
+  Future<void> _showLogoutOptions() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(8, 0, 8, 8),
+                child: Text(
+                  'Pilih tindakan',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.logout),
+                title: const Text('Logout saja'),
+                subtitle: const Text('Shift tetap terbuka'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _logout();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.lock_outline),
+                title: const Text('Tutup shift & logout'),
+                subtitle: const Text('Hitung uang fisik dan tutup shift'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _requestCloseShift();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _settings() => Scaffold(
     body: Center(
       child: _centerCard(
@@ -2653,55 +2933,182 @@ class _PosShellState extends State<PosShell> {
               style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 12),
-            _summaryRow(
-              'Printer',
-              printerConnected ? 'Terhubung' : 'Belum terhubung',
-            ),
             _summaryRow('Mutasi kas (net)', money(cashAdded)),
             for (final adjustment in cashAdjustments.reversed.take(3))
               _summaryRow(
                 '${adjustment.amount < 0 ? 'Keluar' : 'Masuk'} · ${adjustment.reason}',
                 money(adjustment.amount.abs()),
               ),
-            const SizedBox(height: 12),
             _wideOutline(
               'Tambah / keluarkan cash',
               Icons.add_card_outlined,
               _addCashDialog,
             ),
-            const SizedBox(height: 8),
-            _wideOutline(
-              'Pilih printer Bluetooth',
-              Icons.bluetooth_searching,
-              _showPrinterPicker,
-            ),
-            const SizedBox(height: 8),
-            _wideOutline('Tes cetak', Icons.print_outlined, _printTest),
-            if (printerConnected) ...[
-              const SizedBox(height: 8),
-              _wideOutline(
-                'Putuskan printer',
-                Icons.bluetooth_disabled,
-                () async {
-                  await printerConnection?.close();
-                  printerConnection?.dispose();
-                  printerConnection = null;
-                  if (mounted) setState(() {});
-                  if (mounted) _message('Printer diputus.');
-                },
-              ),
-            ],
             const SizedBox(height: 14),
-            _wideOutline(
-              'Logout saja (shift tetap open)',
-              Icons.logout,
-              _logout,
+            _settingsSection(
+              title: 'Printer settings',
+              icon: Icons.print_outlined,
+              subtitle: printMethod == 'system'
+                  ? 'Dialog printer sistem'
+                  : printerConnected
+                  ? 'Bluetooth terhubung'
+                  : 'Bluetooth belum terhubung',
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: printMethod,
+                  decoration: const InputDecoration(labelText: 'Tipe koneksi'),
+                  items: [
+                    if (!kIsWeb)
+                      const DropdownMenuItem(
+                        value: 'bluetooth',
+                        child: Text('Bluetooth thermal (langsung)'),
+                      ),
+                    const DropdownMenuItem(
+                      value: 'system',
+                      child: Text('Dialog sistem / simpan PDF'),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setState(() => printMethod = value);
+                  },
+                ),
+                if (printMethod == 'system') ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Pilih printer atau simpan PDF melalui dialog cetak sistem.',
+                    style: TextStyle(color: muted, fontSize: 12),
+                  ),
+                ],
+                if (printMethod == 'bluetooth' && !kIsWeb) ...[
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<PrinterProtocol>(
+                    initialValue: printerProtocol,
+                    decoration: const InputDecoration(
+                      labelText: 'Protokol printer',
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: PrinterProtocol.escPos,
+                        child: Text('ESC/POS'),
+                      ),
+                      DropdownMenuItem(
+                        value: PrinterProtocol.tspl,
+                        child: Text('TSPL'),
+                      ),
+                      DropdownMenuItem(
+                        value: PrinterProtocol.raw,
+                        child: Text('Raw text'),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) setState(() => printerProtocol = value);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<int?>(
+                    initialValue: printerDpi,
+                    decoration: const InputDecoration(
+                      labelText: 'DPI printer (untuk gambar / TSPL)',
+                    ),
+                    items: const [
+                      DropdownMenuItem<int?>(value: null, child: Text('Pilih DPI')),
+                      DropdownMenuItem(value: 203, child: Text('203 DPI')),
+                      DropdownMenuItem(value: 300, child: Text('300 DPI')),
+                      DropdownMenuItem(value: 600, child: Text('600 DPI')),
+                    ],
+                    onChanged: (value) => setState(() => printerDpi = value),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final field in [
+                        (printerPaperWidthController, 'Kertas · lebar mm'),
+                        (printerPaperHeightController, 'Kertas · tinggi mm'),
+                        (printerContentWidthController, 'Konten · lebar mm'),
+                        (printerContentHeightController, 'Konten · tinggi mm'),
+                      ])
+                        SizedBox(
+                          width: 205,
+                          child: TextField(
+                            controller: field.$1,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: field.$2,
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<int>(
+                    initialValue: printerDirectionDegrees,
+                    decoration: const InputDecoration(
+                      labelText: 'Arah cetak',
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 0, child: Text('0°')),
+                      DropdownMenuItem(value: 180, child: Text('180°')),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) {
+                        setState(() => printerDirectionDegrees = value);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Protokol dipilih manual; deteksi bahasa printer otomatis belum tersedia. '
+                    'DPI harus sesuai spesifikasi printer.',
+                    style: TextStyle(color: muted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  _wideOutline(
+                    'Pilih printer Bluetooth',
+                    Icons.bluetooth_searching,
+                    _showPrinterPicker,
+                  ),
+                ],
+                const SizedBox(height: 8),
+                _wideOutline('Tes cetak', Icons.print_outlined, _printTest),
+                const SizedBox(height: 8),
+                _wideOutline(
+                  'Lihat byte cetak terakhir',
+                  Icons.code,
+                  _showPrintDebug,
+                ),
+                if (printerConnected) ...[
+                  const SizedBox(height: 8),
+                  _wideOutline(
+                    'Putuskan printer',
+                    Icons.bluetooth_disabled,
+                    () async {
+                      await printerConnection?.close();
+                      printerConnection?.dispose();
+                      printerConnection = null;
+                      if (mounted) setState(() {});
+                      if (mounted) _message('Printer diputus.');
+                    },
+                  ),
+                ],
+              ],
             ),
-            const SizedBox(height: 8),
-            _wideOutline(
-              'Tutup Shift & Logout',
-              Icons.lock_outline,
-              _requestCloseShift,
+            const SizedBox(height: 12),
+            _settingsSection(
+              title: 'Akun & shift',
+              icon: Icons.manage_accounts_outlined,
+              initiallyExpanded: true,
+              children: [
+                _wideOutline(
+                  'Logout / tutup shift',
+                  Icons.logout,
+                  _showLogoutOptions,
+                ),
+              ],
             ),
             const SizedBox(height: 8),
             _wideOutline(
@@ -3067,6 +3474,36 @@ class _PosShellState extends State<PosShell> {
           label: Text(label),
         ),
       );
+
+  Widget _settingsSection({
+    required String title,
+    required IconData icon,
+    required List<Widget> children,
+    String? subtitle,
+    bool initiallyExpanded = false,
+  }) => Container(
+    width: double.infinity,
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      border: Border.all(color: line),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: Theme(
+      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: EdgeInsets.zero,
+        initiallyExpanded: initiallyExpanded,
+        leading: Icon(icon, size: 18, color: blueDark),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: subtitle == null ? null : Text(subtitle),
+        children: [
+          const SizedBox(height: 8),
+          ...children,
+        ],
+      ),
+    ),
+  );
 
   void _message(String message) =>
       ScaffoldMessenger.of(context)
