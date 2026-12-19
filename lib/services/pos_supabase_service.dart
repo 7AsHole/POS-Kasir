@@ -232,11 +232,16 @@ class PosSupabaseService {
   Future<ShiftData> closeShift({
     required int shiftId,
     required int physicalCash,
+    required String differenceNote,
   }) async {
     try {
       final result = await _client.rpc(
         'tutup_shift',
-        params: {'p_shift_id': shiftId, 'p_uang_fisik': physicalCash},
+        params: {
+          'p_shift_id': shiftId,
+          'p_uang_fisik': physicalCash,
+          'p_catatan_selisih': differenceNote.trim(),
+        },
       );
       return ShiftData.fromMap(Map<String, dynamic>.from(result as Map));
     } on PostgrestException catch (e) {

@@ -1,13 +1,18 @@
+import 'dart:async';
 import 'dart:math' as math;
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_classic_bluetooth/flutter_classic_bluetooth.dart';
 import 'package:pos_kasir_stevanfleming/admin/admin_pages.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'models/menu_item.dart';
 import 'models/pos_models.dart';
 import 'services/pos_supabase_service.dart';
+import 'utils/number_input_formatter.dart';
 
 const supabaseUrl = String.fromEnvironment(
   'SUPABASE_URL',
@@ -74,7 +79,7 @@ class PosKasirApp extends StatelessWidget {
   const PosKasirApp({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
-    title: 'POS Kasir',
+    title: 'NotaKu POS Kasir',
     debugShowCheckedModeBanner: false,
     theme: ThemeData(
       useMaterial3: true,
@@ -126,6 +131,13 @@ class PosShell extends StatefulWidget {
 }
 
 class _PosShellState extends State<PosShell> {
+  final printer = FlutterClassicBluetooth();
+  final printerDevices = <BtcDevice>[];
+  BtcConnection? printerConnection;
+  StreamSubscription<BtcConnectionState>? printerStatusSubscription;
+  bool printerScanning = false;
+  bool printerConnecting = false;
+  bool get printerConnected => printerConnection?.isConnected ?? false;
   late final PosSupabaseService _service = PosSupabaseService(
     configured: isSupabaseConfigured,
   );
@@ -174,6 +186,7 @@ class _PosShellState extends State<PosShell> {
   final password = TextEditingController();
   final openingController = TextEditingController();
   final physicalController = TextEditingController();
+  final shiftDifferenceNoteController = TextEditingController();
   final cashController = TextEditingController();
   final cashAdjustmentController = TextEditingController();
   final cashAdjustmentReasonController = TextEditingController();
@@ -248,16 +261,155 @@ class _PosShellState extends State<PosShell> {
 
   @override
   void dispose() {
+    printerStatusSubscription?.cancel();
+    printerConnection?.dispose();
     username.dispose();
     password.dispose();
     openingController.dispose();
     physicalController.dispose();
+    shiftDifferenceNoteController.dispose();
     cashController.dispose();
     cashAdjustmentController.dispose();
     cashAdjustmentReasonController.dispose();
     customerController.dispose();
     noteController.dispose();
     super.dispose();
+  }
+
+  Future<void> _scanPrinters() async {
+    try {
+      final permission = await printer.requestPermissions();
+      if (permission != BtcPermissionStatus.granted &&
+          permission != BtcPermissionStatus.notRequired) {
+        _message('Izin Bluetooth belum diberikan.');
+        return;
+      }
+      setState(() {
+        printerScanning = true;
+        printerDevices.clear();
+      });
+      final paired = await printer.getPairedDevices();
+      final nearby = await printer.scan(timeout: const Duration(seconds: 10));
+      final devicesByAddress = <String, BtcDevice>{
+        for (final device in paired) device.address: device,
+        for (final device in nearby) device.address: device,
+      };
+      if (mounted) {
+        setState(() {
+          printerDevices
+            ..clear()
+            ..addAll(devicesByAddress.values);
+        });
+      }
+    } catch (e) {
+      if (mounted) _message('Gagal mencari printer: $e');
+    } finally {
+      if (mounted) setState(() => printerScanning = false);
+    }
+  }
+
+  Future<void> _choosePrinter(BtcDevice device) async {
+    setState(() => printerConnecting = true);
+    try {
+      if (device.bondState != BtcBondState.bonded) {
+        final paired = await printer.bondDevice(device.address);
+        if (!paired) {
+          throw Exception('Pairing dibatalkan atau gagal.');
+        }
+      }
+      await printerConnection?.close();
+      printerConnection?.dispose();
+      printerConnection = await printer.connect(address: device.address);
+      await printerStatusSubscription?.cancel();
+      printerStatusSubscription = printerConnection!.stateStream.listen((_) {
+        if (mounted) setState(() {});
+      });
+      if (mounted) {
+        Navigator.of(context).pop();
+        setState(() {});
+        _message('Terhubung ke printer ${device.displayName}.');
+      }
+    } catch (e) {
+      if (mounted) _message('Gagal menghubungkan printer: $e');
+    } finally {
+      if (mounted) setState(() => printerConnecting = false);
+    }
+  }
+
+  Future<void> _showPrinterPicker() async {
+    var firstScanStarted = false;
+    setState(() => printerScanning = true);
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) {
+          if (!firstScanStarted) {
+            firstScanStarted = true;
+            unawaited(() async {
+              await _scanPrinters();
+              if (dialogContext.mounted) update(() {});
+            }());
+          }
+          return AlertDialog(
+            backgroundColor: Colors.white,
+            title: const Text('Pilih printer Bluetooth'),
+            content: SizedBox(
+              width: 440,
+              height: 320,
+              child: Builder(
+                builder: (context) {
+                  final devices = printerDevices;
+                  return devices.isEmpty
+                      ? Center(
+                          child: Text(
+                            printerScanning
+                                ? 'Mencari printer... Pastikan printer menyala dan sudah dipair.'
+                                : 'Printer tidak ditemukan. Coba pindai lagi.',
+                            textAlign: TextAlign.center,
+                          ),
+                        )
+                      : ListView.separated(
+                          itemCount: devices.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (context, index) {
+                            final device = devices[index];
+                            return ListTile(
+                              leading: const Icon(Icons.print_outlined),
+                              title: Text(device.displayName),
+                              subtitle: Text(device.address),
+                              trailing: device.bondState == BtcBondState.bonded
+                                  ? const Icon(Icons.bluetooth_connected)
+                                  : null,
+                              onTap: printerConnecting
+                                  ? null
+                                  : () => _choosePrinter(device),
+                            );
+                          },
+                        );
+                },
+              ),
+            ),
+            actions: [
+              TextButton.icon(
+                onPressed: printerScanning
+                    ? null
+                    : () async {
+                        update(() => printerScanning = true);
+                        await _scanPrinters();
+                        if (dialogContext.mounted) update(() {});
+                      },
+                icon: const Icon(Icons.refresh),
+                label: const Text('Pindai lagi'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Tutup'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _restoreSession() async {
@@ -469,20 +621,17 @@ class _PosShellState extends State<PosShell> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Row(
-                  children: [
-                    Icon(Icons.storefront_rounded, color: blueDark),
-                    SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        'Masuk ke POS Kasir',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                  ],
+                Image.asset(
+                  'assets/branding/notaku_logo_cropped.png',
+                  width: 120,
+                  height: 120,
+                  fit: BoxFit.contain,
+                  semanticLabel: 'NotaKu POS Kasir',
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Masuk ke NotaKu',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 22),
                 _field('Username', username, hint: 'username'),
@@ -599,8 +748,16 @@ class _PosShellState extends State<PosShell> {
     ),
     child: Row(
       children: [
+        Image.asset(
+          'assets/branding/notaku_mark.png',
+          width: 36,
+          height: 36,
+          fit: BoxFit.contain,
+          semanticLabel: 'Logo NotaKu',
+        ),
+        const SizedBox(width: 8),
         const Text(
-          'POS Kasir',
+          'NotaKu POS Kasir',
           style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
         ),
         const Spacer(),
@@ -1121,6 +1278,7 @@ class _PosShellState extends State<PosShell> {
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           backgroundColor: Colors.white,
+          scrollable: true,
           title: Text('${menu.name} · ${money(menu.price)}'),
           content: SizedBox(
             width: 360,
@@ -1204,6 +1362,7 @@ class _PosShellState extends State<PosShell> {
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           backgroundColor: Colors.white,
+          scrollable: true,
           title: Text('Edit pesanan · ${entry.menu.name}'),
           content: SizedBox(
             width: 380,
@@ -1292,6 +1451,7 @@ class _PosShellState extends State<PosShell> {
               .toList();
           return AlertDialog(
             backgroundColor: Colors.white,
+            scrollable: true,
             title: const Text('Pilih customer'),
             content: SizedBox(
               width: 380,
@@ -1488,6 +1648,7 @@ class _PosShellState extends State<PosShell> {
             canPop: !isPaying,
             child: AlertDialog(
               backgroundColor: Colors.white,
+              scrollable: true,
               title: const Text('Pembayaran'),
               content: SizedBox(
                 width: 400,
@@ -1633,24 +1794,20 @@ class _PosShellState extends State<PosShell> {
                 ),
               ),
               const SizedBox(height: 20),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _printKitchen,
-                      icon: const Icon(Icons.print_outlined),
-                      label: const Text('Cetak Dapur'),
-                    ),
+                  OutlinedButton.icon(
+                    onPressed: _printKitchen,
+                    icon: const Icon(Icons.restaurant_outlined),
+                    label: const Text('Cetak Dapur'),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _printReceipt,
-                      icon: const Icon(Icons.receipt_long_outlined),
-                      label: const Text('Cetak Nota'),
-                    ),
+                  OutlinedButton.icon(
+                    onPressed: _previewReceipt,
+                    icon: const Icon(Icons.receipt_long_outlined),
+                    label: const Text('Cetak Nota'),
                   ),
-                  const SizedBox(width: 8),
                   FilledButton(
                     onPressed: () => setState(() {
                       customer = '';
@@ -1675,210 +1832,344 @@ class _PosShellState extends State<PosShell> {
     return sales.isEmpty ? null : sales.last;
   }
 
-  void _printKitchen() {
-    final sale = _saleForPrint;
-    if (sale == null) return;
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: Colors.white,
-        title: Text('Cetak dapur · Antrian ${sale.number}'),
-        content: SizedBox(
-          width: 380,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Customer: ${sale.customer}'),
-              Text('Waktu: ${_saleTime(sale)}'),
-              const Divider(),
-              for (final item in sale.items)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 5),
-                  child: Text(
-                    '${item.quantity} × ${item.name} · ${_orderTypeLabel(item.type)}'
-                    '${item.note.isEmpty ? '' : '\n  Note: ${item.note}'}',
-                  ),
-                ),
-              const Divider(),
-              const Text(
-                'Preview dapur tanpa harga. Hubungkan printer Bluetooth untuk mencetak.',
-                style: TextStyle(fontSize: 12, color: muted),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Tutup'),
-          ),
-        ],
-      ),
-    );
+  Future<void> _sendPrinterTicket(
+    List<String> lines, {
+    Set<int> boldLines = const {},
+    Set<int> centeredLines = const {},
+  }) async {
+    final connection = printerConnection;
+    if (connection == null || !connection.isConnected) {
+      _message('Printer belum terhubung. Sambungkan dari Setting.');
+      return;
+    }
+    try {
+      final bytes = <int>[0x1b, 0x40]; // Initialize printer.
+      for (var i = 0; i < lines.length; i++) {
+        bytes.addAll([0x1b, 0x61, centeredLines.contains(i) ? 1 : 0]);
+        bytes.addAll([0x1b, 0x45, boldLines.contains(i) ? 1 : 0]);
+        bytes.addAll(utf8.encode(lines[i]));
+        bytes.add(0x0a);
+      }
+      bytes.addAll([0x1b, 0x64, 3, 0x1d, 0x56, 0]); // Feed and cut.
+      await connection.output.writeBytes(bytes);
+      await connection.output.allSent;
+      if (mounted) _message('Struk berhasil dikirim ke printer.');
+    } catch (e) {
+      if (mounted) _message('Gagal mencetak: $e');
+    }
   }
 
-  void _printReceipt() {
-    final sale = _saleForPrint;
-    if (sale == null) return;
-    showDialog<void>(
+  Future<void> _showTicketPreview(
+    String title,
+    List<String> lines, {
+    Set<int> boldLines = const {},
+    Set<int> centeredLines = const {},
+  }) async {
+    final connected = printerConnected;
+    await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: Colors.white,
-        title: const Text('Preview nota'),
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
         content: SizedBox(
-          width: 400,
+          width: 360,
+          height: 420,
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text('POS Kasir'),
-              Text(
-                'No. antrian: ${sale.number}  ·  ID: POS-${sale.id ?? sale.number}',
-              ),
-              Text('Kasir: $staffName  ·  Customer: ${sale.customer}'),
-              Text('Waktu: ${_saleTime(sale)}'),
-              const Divider(),
-              for (final item in sale.items)
-                _summaryRow(
-                  '${item.name} × ${item.quantity}',
-                  money(item.unitPrice * item.quantity),
+              if (!connected) ...[
+                const Text(
+                  'Printer belum tersambung. Ini hanya preview; dokumen belum tercetak.',
+                  style: TextStyle(
+                    color: Color(0xFF9A5B00),
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              const Divider(),
-              _summaryRow('Total', money(sale.total), bold: true),
-              _summaryRow('Metode', _paymentLabel(sale.method)),
-              if (sale.method == 'cash') ...[
-                _summaryRow('Uang diterima', money(sale.cashReceived)),
-                _summaryRow('Kembalian', money(sale.cashReceived - sale.total)),
+                const SizedBox(height: 12),
               ],
-              const SizedBox(height: 8),
-              const Text(
-                'Preview nota. Transaksi tetap tersimpan bila pencetakan gagal.',
-                style: TextStyle(fontSize: 12, color: muted),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    color: const Color(0xFFF5F6F8),
+                    child: SelectableText(
+                      lines.join('\n'),
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 13,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ],
           ),
         ),
         actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Tutup'),
           ),
+          if (connected)
+            FilledButton.icon(
+              onPressed: () async {
+                Navigator.pop(dialogContext);
+                await _sendPrinterTicket(
+                  lines,
+                  boldLines: boldLines,
+                  centeredLines: centeredLines,
+                );
+              },
+              icon: const Icon(Icons.print_outlined),
+              label: const Text('Cetak'),
+            ),
         ],
       ),
     );
   }
 
-  Widget _history() => Padding(
-    padding: const EdgeInsets.all(20),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            const Expanded(
-              child: Text(
-                'Hasil transaksi',
-                style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
-              ),
-            ),
-            Text('Tanggal  $today', style: const TextStyle(color: muted)),
-          ],
+  Future<void> _printKitchen() async {
+    final sale = _saleForPrint;
+    if (sale == null) {
+      _message('Belum ada transaksi untuk dicetak.');
+      return;
+    }
+    final lines = <String>[
+      'TIKET DAPUR',
+      'ANTRIAN ${sale.number}',
+      'Customer: ${sale.customer}',
+      'Waktu: ${_saleTime(sale)}',
+      '--------------------------------',
+      for (final item in sale.items) ...[
+        '${item.quantity}x ${item.name}',
+        '   ${_orderTypeLabel(item.type)}',
+        if (item.note.isNotEmpty) '   Note: ${item.note}',
+      ],
+    ];
+    if (!printerConnected) {
+      await _showTicketPreview(
+        'Preview Tiket Dapur',
+        lines,
+        boldLines: {0, 1},
+        centeredLines: {0},
+      );
+      return;
+    }
+    await _sendPrinterTicket(lines, boldLines: {0, 1}, centeredLines: {0});
+  }
+
+  Future<void> _previewReceipt() async {
+    final sale = _saleForPrint;
+    if (sale == null) {
+      _message('Belum ada transaksi untuk ditampilkan.');
+      return;
+    }
+    final lines = <String>[
+      'NOTAKU POS KASIR',
+      'No antrian: ${sale.number}  ID: POS-${sale.id ?? sale.number}',
+      'Kasir: $staffName',
+      'Customer: ${sale.customer}',
+      'Waktu: ${_saleTime(sale)}',
+      '--------------------------------',
+      for (final item in sale.items) ...[
+        '${item.name} x ${item.quantity}',
+        '  ${money(item.unitPrice * item.quantity)}',
+      ],
+      '--------------------------------',
+      'TOTAL: ${money(sale.total)}',
+      'Metode: ${_paymentLabel(sale.method)}',
+      if (sale.method == 'cash') 'Diterima: ${money(sale.cashReceived)}',
+      if (sale.method == 'cash')
+        'Kembalian: ${money(sale.cashReceived - sale.total)}',
+      'Terima kasih',
+    ];
+    final totalLineIndex = lines.indexWhere(
+      (line) => line.startsWith('TOTAL:'),
+    );
+    await _showTicketPreview(
+      'Preview Nota',
+      lines,
+      boldLines: {0, totalLineIndex},
+      centeredLines: {0},
+    );
+  }
+
+  Future<void> _printReceipt() async {
+    final sale = _saleForPrint;
+    if (sale == null) {
+      _message('Belum ada transaksi untuk dicetak.');
+      return;
+    }
+    final lines = <String>[
+      'NOTAKU POS KASIR',
+      'No antrian: ${sale.number}  ID: POS-${sale.id ?? sale.number}',
+      'Kasir: $staffName',
+      'Customer: ${sale.customer}',
+      'Waktu: ${_saleTime(sale)}',
+      '--------------------------------',
+      for (final item in sale.items) ...[
+        '${item.name} x ${item.quantity}',
+        '  ${money(item.unitPrice * item.quantity)}',
+      ],
+      '--------------------------------',
+      'TOTAL: ${money(sale.total)}',
+      'Metode: ${_paymentLabel(sale.method)}',
+      if (sale.method == 'cash') 'Diterima: ${money(sale.cashReceived)}',
+      if (sale.method == 'cash')
+        'Kembalian: ${money(sale.cashReceived - sale.total)}',
+      'Terima kasih',
+    ];
+    final totalLineIndex = lines.indexWhere(
+      (line) => line.startsWith('TOTAL:'),
+    );
+    await _sendPrinterTicket(
+      lines,
+      boldLines: {0, totalLineIndex},
+      centeredLines: {0},
+    );
+  }
+
+  Future<void> _printTest() async {
+    await _sendPrinterTicket(
+      ['TES CETAK', 'NotaKu POS Kasir', today],
+      boldLines: {0},
+      centeredLines: {0},
+    );
+  }
+
+  Widget _history() => LayoutBuilder(
+    builder: (context, constraints) {
+      final compact = constraints.maxWidth < 760;
+      final visibleSales = sales.reversed
+          .where(
+            (sale) =>
+                saleFilter.isEmpty ||
+                sale.customer.toLowerCase().contains(
+                  saleFilter.toLowerCase(),
+                ) ||
+                sale.number.toString().contains(saleFilter),
+          )
+          .toList(growable: false);
+      final summary = Column(
+        children: [
+          _summaryRow('Cash', money(cashSales)),
+          _summaryRow('QRIS', money(qrisSales)),
+          _summaryRow(
+            'Total pendapatan',
+            money(cashSales + qrisSales),
+            bold: true,
+          ),
+          _summaryRow('Cash di kasir awal', money(openingCash)),
+          _summaryRow('Mutasi kas (net)', money(cashAdded)),
+          _summaryRow('Cash seharusnya', money(cashExpected)),
+        ],
+      );
+      final search = TextField(
+        onChanged: (value) => setState(() => saleFilter = value),
+        decoration: const InputDecoration(
+          prefixIcon: Icon(Icons.search),
+          hintText: 'Cari customer / antrian',
         ),
-        const SizedBox(height: 8),
-        Row(
+      );
+
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: Column(
-                children: [
-                  _summaryRow('Cash', money(cashSales)),
-                  _summaryRow('QRIS', money(qrisSales)),
-                  _summaryRow(
-                    'Total pendapatan',
-                    money(cashSales + qrisSales),
-                    bold: true,
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Hasil transaksi',
+                    style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
                   ),
-                  _summaryRow('Cash di kasir awal', money(openingCash)),
-                  _summaryRow('Mutasi kas (net)', money(cashAdded)),
-                  _summaryRow('Cash seharusnya', money(cashExpected)),
+                ),
+                Text('Tanggal  $today', style: const TextStyle(color: muted)),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (compact) ...[
+              summary,
+              const SizedBox(height: 8),
+              search,
+            ] else
+              Row(
+                children: [
+                  Expanded(child: summary),
+                  const SizedBox(width: 18),
+                  SizedBox(width: 220, child: search),
                 ],
               ),
-            ),
-            const SizedBox(width: 18),
-            SizedBox(
-              width: 220,
-              child: TextField(
-                onChanged: (value) => setState(() => saleFilter = value),
-                decoration: const InputDecoration(
-                  prefixIcon: Icon(Icons.search),
-                  hintText: 'Cari customer / antrian',
+            const Divider(height: 22),
+            if (sales.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Text(
+                  'Belum ada transaksi pada shift ini.',
+                  style: TextStyle(color: muted),
                 ),
+              )
+            else if (visibleSales.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Text(
+                  'Tidak ada transaksi yang cocok dengan pencarian.',
+                  style: TextStyle(color: muted),
+                ),
+              )
+            else
+              ListView.separated(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: visibleSales.length,
+                separatorBuilder: (_, _) => const Divider(height: 1),
+                itemBuilder: (context, index) {
+                  final sale = visibleSales[index];
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: CircleAvatar(
+                      backgroundColor: bluePale,
+                      child: Text(
+                        '${sale.number}',
+                        style: const TextStyle(color: blueDark),
+                      ),
+                    ),
+                    title: Text(
+                      'No ${sale.number}  ·  ${sale.customer}${sale.voided ? '  ·  VOID' : ''}',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: sale.voided ? muted : ink,
+                      ),
+                    ),
+                    subtitle: Text(
+                      '${_paymentLabel(sale.method)}  ·  ${_saleTime(sale)}',
+                    ),
+                    trailing: Text(
+                      money(sale.total),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    onTap: () => setState(() {
+                      selectedSale = sales.indexOf(sale);
+                      page = PosPage.detail;
+                    }),
+                  );
+                },
+              ),
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.icon(
+                onPressed: _requestCloseShift,
+                icon: const Icon(Icons.lock_outline),
+                label: const Text('Tutup Shift'),
               ),
             ),
           ],
         ),
-        const Divider(height: 22),
-        Expanded(
-          child: sales.isEmpty
-              ? const Center(
-                  child: Text(
-                    'Belum ada transaksi pada shift ini.',
-                    style: TextStyle(color: muted),
-                  ),
-                )
-              : ListView.separated(
-                  itemCount: sales.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final sale = sales[sales.length - index - 1];
-                    if (saleFilter.isNotEmpty &&
-                        !sale.customer.toLowerCase().contains(
-                          saleFilter.toLowerCase(),
-                        ) &&
-                        !sale.number.toString().contains(saleFilter)) {
-                      return const SizedBox.shrink();
-                    }
-                    return ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: CircleAvatar(
-                        backgroundColor: bluePale,
-                        child: Text(
-                          '${sale.number}',
-                          style: const TextStyle(color: blueDark),
-                        ),
-                      ),
-                      title: Text(
-                        'No ${sale.number}  ·  ${sale.customer}${sale.voided ? '  ·  VOID' : ''}',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: sale.voided ? muted : ink,
-                        ),
-                      ),
-                      subtitle: Text(
-                        '${_paymentLabel(sale.method)}  ·  ${_saleTime(sale)}',
-                      ),
-                      trailing: Text(
-                        money(sale.total),
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      onTap: () => setState(() {
-                        selectedSale = sales.indexOf(sale);
-                        page = PosPage.detail;
-                      }),
-                    );
-                  },
-                ),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FilledButton.icon(
-            onPressed: _requestCloseShift,
-            icon: const Icon(Icons.lock_outline),
-            label: const Text('Tutup Shift'),
-          ),
-        ),
-      ],
-    ),
+      );
+    },
   );
 
   Widget _detail() {
@@ -1921,30 +2212,23 @@ class _PosShellState extends State<PosShell> {
                 _summaryRow('Alasan void', sale.voidReason!),
               const SizedBox(height: 20),
               Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   OutlinedButton(
                     onPressed: () => setState(() => page = PosPage.history),
                     child: const Text('Back'),
                   ),
-                  const Spacer(),
-                  OutlinedButton(
-                    onPressed: (sale.voided || sale.id == null)
-                        ? null
-                        : () => _voidSale(sale),
-                    child: const Text('Void'),
+                  OutlinedButton.icon(
+                    onPressed: _previewReceipt,
+                    icon: const Icon(Icons.receipt_long_outlined),
+                    label: const Text('Cetak Nota'),
                   ),
-                  const SizedBox(width: 9),
                   FilledButton.icon(
                     onPressed: _printReceipt,
                     icon: const Icon(Icons.print_outlined),
                     label: const Text('Cetak ulang'),
                   ),
                 ],
-              ),
-              const SizedBox(height: 9),
-              const Text(
-                'Void meminta alasan, hanya selama shift open.',
-                style: TextStyle(color: muted, fontSize: 12),
               ),
             ],
           ),
@@ -2051,6 +2335,7 @@ class _PosShellState extends State<PosShell> {
 
   void _requestCloseShift() {
     physicalController.clear();
+    shiftDifferenceNoteController.clear();
     setState(() => page = PosPage.closeShift);
   }
 
@@ -2073,6 +2358,7 @@ class _PosShellState extends State<PosShell> {
           canPop: !submitting,
           child: AlertDialog(
             backgroundColor: Colors.white,
+            scrollable: true,
             title: Text(
               isWithdrawal ? 'Catat cash keluar' : 'Tambah cash ke laci',
             ),
@@ -2188,6 +2474,8 @@ class _PosShellState extends State<PosShell> {
     final physicalText = physicalController.text.replaceAll('.', '').trim();
     final physical = int.tryParse(physicalText);
     final expected = cashExpected;
+    final difference = (physical ?? 0) - expected;
+    final needsDifferenceNote = physical != null && difference != 0;
     return Scaffold(
       body: Center(
         child: _centerCard(
@@ -2225,9 +2513,28 @@ class _PosShellState extends State<PosShell> {
               const SizedBox(height: 8),
               _summaryRow(
                 'Selisih',
-                money((physical ?? 0) - expected),
+                money(difference),
                 bold: true,
               ),
+              if (needsDifferenceNote) ...[
+                const SizedBox(height: 12),
+                _field(
+                  'Catatan selisih (wajib)',
+                  shiftDifferenceNoteController,
+                  hint: difference > 0
+                      ? 'Contoh: ada uang tambahan dari kasir'
+                      : 'Contoh: uang dipakai untuk kebutuhan toko',
+                  onChanged: (_) => setState(() {}),
+                ),
+                if (shiftDifferenceNoteController.text.trim().isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 6),
+                    child: Text(
+                      'Catatan wajib diisi jika ada selisih.',
+                      style: TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ),
+              ],
               const SizedBox(height: 8),
               const Text(
                 'Antrian berikutnya mulai dari 1',
@@ -2242,7 +2549,9 @@ class _PosShellState extends State<PosShell> {
                   ),
                   const Spacer(),
                   FilledButton(
-                    onPressed: physical == null
+                    onPressed: physical == null ||
+                            (needsDifferenceNote &&
+                                shiftDifferenceNoteController.text.trim().isEmpty)
                         ? null
                         : () => _confirmCloseShiftDialog(physical),
                     child: const Text('Konfirmasi tutup'),
@@ -2263,6 +2572,11 @@ class _PosShellState extends State<PosShell> {
     }
     if (currentShiftId == null) {
       _message('Shift tidak ditemukan.');
+      return;
+    }
+    final differenceNote = shiftDifferenceNoteController.text.trim();
+    if (physical != cashExpected && differenceNote.isEmpty) {
+      _message('Catatan wajib diisi jika ada selisih cash.');
       return;
     }
     var submitting = false;
@@ -2295,6 +2609,7 @@ class _PosShellState extends State<PosShell> {
                           await _service.closeShift(
                             shiftId: currentShiftId!,
                             physicalCash: physical,
+                            differenceNote: differenceNote,
                           );
                           await _service.signOut();
                           if (!mounted) return;
@@ -2338,7 +2653,10 @@ class _PosShellState extends State<PosShell> {
               style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 12),
-            _summaryRow('Printer', 'Belum terhubung'),
+            _summaryRow(
+              'Printer',
+              printerConnected ? 'Terhubung' : 'Belum terhubung',
+            ),
             _summaryRow('Mutasi kas (net)', money(cashAdded)),
             for (final adjustment in cashAdjustments.reversed.take(3))
               _summaryRow(
@@ -2355,12 +2673,24 @@ class _PosShellState extends State<PosShell> {
             _wideOutline(
               'Pilih printer Bluetooth',
               Icons.bluetooth_searching,
-              () => _message(
-                'Pairing Bluetooth tersedia setelah integrasi printer.',
-              ),
+              _showPrinterPicker,
             ),
             const SizedBox(height: 8),
-            _wideOutline('Tes cetak', Icons.print_outlined, _printReceipt),
+            _wideOutline('Tes cetak', Icons.print_outlined, _printTest),
+            if (printerConnected) ...[
+              const SizedBox(height: 8),
+              _wideOutline(
+                'Putuskan printer',
+                Icons.bluetooth_disabled,
+                () async {
+                  await printerConnection?.close();
+                  printerConnection?.dispose();
+                  printerConnection = null;
+                  if (mounted) setState(() {});
+                  if (mounted) _message('Printer diputus.');
+                },
+              ),
+            ],
             const SizedBox(height: 14),
             _wideOutline(
               'Logout saja (shift tetap open)',
@@ -2508,11 +2838,12 @@ class _PosShellState extends State<PosShell> {
       }
     },
     onViewTransactions: _showAdminTransactions,
-    onForceCloseShift: (shift, physicalCash) async {
+    onForceCloseShift: (shift, physicalCash, differenceNote) async {
       try {
         await _service.closeShift(
           shiftId: shift.id,
           physicalCash: physicalCash,
+          differenceNote: differenceNote,
         );
         await _loadAdminReport(adminSelectedDate, adminSelectedCashierId);
         if (mounted) _message('Shift ${shift.cashier} berhasil ditutup admin.');
@@ -2668,27 +2999,7 @@ class _PosShellState extends State<PosShell> {
         obscureText: obscure,
         enabled: enabled,
         keyboardType: number ? TextInputType.number : TextInputType.text,
-        inputFormatters: number
-            ? [
-                TextInputFormatter.withFunction((oldValue, newValue) {
-                  final digits = newValue.text.replaceAll(
-                    RegExp(r'[^0-9]'),
-                    '',
-                  );
-                  if (digits.isEmpty) return TextEditingValue.empty;
-                  final formatted = digits.replaceAllMapped(
-                    RegExp(r'\B(?=(\d{3})+(?!\d))'),
-                    (_) => '.',
-                  );
-                  return TextEditingValue(
-                    text: formatted,
-                    selection: TextSelection.collapsed(
-                      offset: formatted.length,
-                    ),
-                  );
-                }),
-              ]
-            : null,
+        inputFormatters: number ? [ThousandsSeparatorInputFormatter()] : null,
         onChanged: onChanged,
         onSubmitted: onSubmitted,
         decoration: InputDecoration(hintText: hint),

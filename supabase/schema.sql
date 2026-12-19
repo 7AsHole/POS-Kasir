@@ -47,11 +47,15 @@ CREATE TABLE IF NOT EXISTS public.shift_kasir (
   cash_seharusnya bigint,
   uang_fisik bigint,
   selisih bigint,
+  catatan_selisih text,
   dibuka_pada timestamp with time zone NOT NULL DEFAULT now(),
   ditutup_pada timestamp with time zone,
   CONSTRAINT shift_kasir_pkey PRIMARY KEY (id),
   CONSTRAINT shift_kasir_kasir_id_fkey FOREIGN KEY (kasir_id) REFERENCES public.profiles(id)
 );
+
+ALTER TABLE public.shift_kasir
+  ADD COLUMN IF NOT EXISTS catatan_selisih text;
 
 CREATE UNIQUE INDEX IF NOT EXISTS shift_kasir_one_open_per_kasir_uidx
   ON public.shift_kasir (kasir_id)
@@ -133,6 +137,7 @@ AS $$
     WHERE id = auth.uid()
       AND is_active = true
   );
+
 $$;
 
 CREATE OR REPLACE FUNCTION public.is_active_admin()
@@ -438,9 +443,12 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.tutup_shift(bigint, bigint);
+
 CREATE OR REPLACE FUNCTION public.tutup_shift(
   p_shift_id bigint,
-  p_uang_fisik bigint
+  p_uang_fisik bigint,
+  p_catatan_selisih text
 )
 RETURNS public.shift_kasir
 LANGUAGE plpgsql
@@ -455,6 +463,7 @@ DECLARE
   v_cash_added bigint := 0;
   v_expected bigint := 0;
   v_diff bigint := 0;
+  v_reason text := btrim(coalesce(p_catatan_selisih, ''));
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Unauthorized: user belum login.';
@@ -502,11 +511,16 @@ BEGIN
   v_expected := v_shift.modal_awal + v_cash_sales + v_cash_added;
   v_diff := p_uang_fisik - v_expected;
 
+  IF v_diff <> 0 AND v_reason = '' THEN
+    RAISE EXCEPTION 'Catatan selisih wajib diisi.';
+  END IF;
+
   UPDATE public.shift_kasir
   SET status = 'closed',
       cash_seharusnya = v_expected,
       uang_fisik = p_uang_fisik,
       selisih = v_diff,
+      catatan_selisih = CASE WHEN v_diff = 0 THEN NULL ELSE v_reason END,
       ditutup_pada = now()
   WHERE id = p_shift_id
   RETURNING * INTO v_shift;
@@ -893,7 +907,7 @@ GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
 REVOKE ALL ON FUNCTION public.buka_shift(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.tambah_cash_shift(bigint, bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.keluar_cash_shift(bigint, bigint, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.tutup_shift(bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.tutup_shift(bigint, bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.simpan_transaksi(uuid, bigint, bigint, text, bigint, jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.void_transaksi(bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.set_menu_active(bigint, boolean) FROM PUBLIC;
@@ -901,7 +915,7 @@ REVOKE ALL ON FUNCTION public.set_menu_active(bigint, boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.buka_shift(bigint) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.tambah_cash_shift(bigint, bigint, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.keluar_cash_shift(bigint, bigint, text) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.tutup_shift(bigint, bigint) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.tutup_shift(bigint, bigint, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.simpan_transaksi(uuid, bigint, bigint, text, bigint, jsonb) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.void_transaksi(bigint, text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.set_menu_active(bigint, boolean) TO authenticated;

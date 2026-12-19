@@ -1,10 +1,13 @@
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../models/menu_item.dart';
 import '../models/pos_models.dart';
+import '../utils/number_input_formatter.dart';
 
 const _blue = Color(0xFF4E83B5);
 const _paleBlue = Color(0xFFEAF3FC);
@@ -59,7 +62,11 @@ class AdminPages extends StatefulWidget {
   final Future<bool> Function(StaffProfile cashier, String newUsername)
   onUpdateUsername;
   final VoidCallback onViewTransactions;
-  final Future<void> Function(AdminShiftSummary shift, int physicalCash)
+  final Future<void> Function(
+    AdminShiftSummary shift,
+    int physicalCash,
+    String differenceNote,
+  )
   onForceCloseShift;
   final VoidCallback onExport;
 
@@ -144,38 +151,87 @@ class _AdminPagesState extends State<AdminPages> {
   }
 
   Future<void> _forceCloseShift(AdminShiftSummary shift) async {
-    final controller = TextEditingController();
-    final physical = await showDialog<int>(
+    final physicalController = TextEditingController();
+    final noteController = TextEditingController();
+    final result = await showDialog<(int, String)>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: Colors.white,
-        title: Text('Tutup shift ${shift.cashier}?'),
-        content: TextField(
-          controller: controller,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: 'Uang fisik di laci'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final parsed = int.tryParse(
-                controller.text.replaceAll('.', '').trim(),
-              );
-              if (parsed == null || parsed < 0) return;
-              Navigator.pop(dialogContext, parsed);
-            },
-            child: const Text('Konfirmasi'),
-          ),
-        ],
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) {
+          final physical = int.tryParse(
+            physicalController.text.replaceAll('.', '').trim(),
+          );
+          final difference = (physical ?? shift.expectedCash) -
+              shift.expectedCash;
+          final needsNote = physical != null && difference != 0;
+          return AlertDialog(
+            backgroundColor: Colors.white,
+            scrollable: true,
+            title: Text('Tutup shift ${shift.cashier}?'),
+            content: SizedBox(
+              width: 380,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Cash seharusnya: ${widget.formatCurrency(shift.expectedCash)}',
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: physicalController,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [ThousandsSeparatorInputFormatter()],
+                    onChanged: (_) => update(() {}),
+                    decoration: const InputDecoration(
+                      labelText: 'Uang fisik di laci',
+                    ),
+                  ),
+                  if (physical != null) ...[
+                    const SizedBox(height: 8),
+                    Text('Selisih: ${widget.formatCurrency(difference)}'),
+                  ],
+                  if (needsNote) ...[
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: noteController,
+                      minLines: 2,
+                      maxLines: 4,
+                      onChanged: (_) => update(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Catatan selisih (wajib)',
+                        hintText: 'Jelaskan selisih cash',
+                        alignLabelWithHint: true,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Batal'),
+              ),
+              FilledButton(
+                onPressed: physical == null ||
+                        physical < 0 ||
+                        (needsNote && noteController.text.trim().isEmpty)
+                    ? null
+                    : () => Navigator.pop(
+                        dialogContext,
+                        (physical, noteController.text.trim()),
+                      ),
+                child: const Text('Konfirmasi'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    controller.dispose();
-    if (physical == null) return;
-    await widget.onForceCloseShift(shift, physical);
+    physicalController.dispose();
+    noteController.dispose();
+    if (result == null) return;
+    await widget.onForceCloseShift(shift, result.$1, result.$2);
   }
 
   @override
@@ -206,8 +262,16 @@ class _AdminPagesState extends State<AdminPages> {
     ),
     child: Row(
       children: [
+        Image.asset(
+          'assets/branding/notaku_mark.png',
+          width: 30,
+          height: 30,
+          fit: BoxFit.contain,
+          semanticLabel: 'NotaKu',
+        ),
+        const SizedBox(width: 8),
         const Text(
-          'POS Kasir',
+          'NotaKu POS Kasir',
           style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
         ),
         const Spacer(),
@@ -278,167 +342,171 @@ class _AdminPagesState extends State<AdminPages> {
     _ => _cashierManagement(),
   };
 
-  Widget _reports() {
-    final activeCashierValue =
-        widget.cashiers.any((c) => c.id == _cashierFilterId)
-        ? _cashierFilterId
-        : null;
-    return Padding(
-      padding: const EdgeInsets.all(18),
-      child: Column(
+  Widget _reports() => LayoutBuilder(
+    builder: (context, constraints) {
+      final compact = constraints.maxWidth < 760;
+      final activeCashierValue =
+          widget.cashiers.any((cashier) => cashier.id == _cashierFilterId)
+          ? _cashierFilterId
+          : null;
+      final dateField = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Tanggal',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    const SizedBox(height: 5),
-                    TextField(
-                      controller: dateController,
-                      decoration: InputDecoration(
-                        hintText: 'dd/mm/yyyy',
-                        suffixIcon: IconButton(
-                          tooltip: 'Pilih tanggal',
-                          onPressed: widget.reportLoading ? null : _pickDate,
-                          icon: const Icon(
-                            Icons.calendar_today_outlined,
-                            size: 18,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+          const Text('Tanggal', style: TextStyle(fontSize: 12, color: _muted)),
+          const SizedBox(height: 5),
+          TextField(
+            controller: dateController,
+            decoration: InputDecoration(
+              hintText: 'dd/mm/yyyy',
+              suffixIcon: IconButton(
+                tooltip: 'Pilih tanggal',
+                onPressed: widget.reportLoading ? null : _pickDate,
+                icon: const Icon(Icons.calendar_today_outlined, size: 18),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: DropdownButtonFormField<String?>(
-                  initialValue: activeCashierValue,
-                  decoration: const InputDecoration(labelText: 'Kasir'),
-                  items: [
-                    const DropdownMenuItem<String?>(
-                      value: null,
-                      child: Text('Semua kasir'),
-                    ),
-                    for (final cashier in widget.cashiers)
-                      DropdownMenuItem<String?>(
-                        value: cashier.id,
-                        child: Text(cashier.name),
-                      ),
-                  ],
-                  onChanged: (value) =>
-                      setState(() => _cashierFilterId = value),
-                ),
-              ),
-              const SizedBox(width: 12),
-              SizedBox(
-                height: 48,
-                child: FilledButton(
-                  onPressed: widget.reportLoading ? null : _applyFilter,
-                  child: widget.reportLoading
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : const Text('Tampilkan'),
-                ),
-              ),
-            ],
+            ),
           ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: _metric(
-                  'Omzet',
-                  widget.formatCurrency(widget.report.revenue),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _metric(
-                  'Transaksi',
-                  '${widget.report.transactionCount}',
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _metric(
-                  'Cash',
-                  widget.formatCurrency(widget.report.cashTotal),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _metric(
-                  'QRIS',
-                  widget.formatCurrency(widget.report.qrisTotal),
-                ),
-              ),
-            ],
+        ],
+      );
+      final cashierField = DropdownButtonFormField<String?>(
+        initialValue: activeCashierValue,
+        decoration: const InputDecoration(labelText: 'Kasir'),
+        items: [
+          const DropdownMenuItem<String?>(
+            value: null,
+            child: Text('Semua kasir'),
           ),
-          const SizedBox(height: 16),
-          const Text(
-            'Rekap shift',
-            style: TextStyle(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 8),
-          _tableHeader(const [
-            'Kasir',
-            'Modal awal',
-            'Mutasi kas net',
-            'Cash seharusnya',
-            'Uang fisik',
-            'Selisih',
-          ]),
-          Expanded(
-            child: widget.report.shifts.isEmpty
-                ? const Center(
-                    child: Text(
-                      'Belum ada data shift pada filter ini.',
-                      style: TextStyle(color: _muted),
-                    ),
-                  )
-                : ListView(
-                    children: [
-                      for (final shift in widget.report.shifts)
-                        _tableRow([
-                          shift.status == 'open'
-                              ? '${shift.cashier} (Open)'
-                              : shift.cashier,
-                          widget.formatCurrency(shift.openingCash),
-                          widget.formatCurrency(shift.cashAdded),
-                          widget.formatCurrency(shift.expectedCash),
-                          shift.physicalCash == null
-                              ? '—'
-                              : widget.formatCurrency(shift.physicalCash!),
-                          shift.difference == null
-                              ? '—'
-                              : widget.formatCurrency(shift.difference!),
-                        ]),
-                    ],
+          for (final cashier in widget.cashiers)
+            DropdownMenuItem<String?>(
+              value: cashier.id,
+              child: Text(cashier.name),
+            ),
+        ],
+        onChanged: (value) => setState(() => _cashierFilterId = value),
+      );
+      final applyButton = SizedBox(
+        height: 48,
+        child: FilledButton(
+          onPressed: widget.reportLoading ? null : _applyFilter,
+          child: widget.reportLoading
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
                   ),
+                )
+              : const Text('Tampilkan'),
+        ),
+      );
+      final metrics = [
+        _metric('Omzet', widget.formatCurrency(widget.report.revenue)),
+        _metric('Transaksi', '${widget.report.transactionCount}'),
+        _metric('Cash', widget.formatCurrency(widget.report.cashTotal)),
+        _metric('QRIS', widget.formatCurrency(widget.report.qrisTotal)),
+      ];
+      final table = SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: SizedBox(
+          width: compact ? 760 : constraints.maxWidth - 36,
+          child: Column(
+            children: [
+              _tableHeader(const [
+                'Kasir',
+                'Modal awal',
+                'Mutasi kas net',
+                'Cash seharusnya',
+                'Uang fisik',
+                'Selisih',
+              ]),
+              if (widget.report.shifts.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 18),
+                  child: Text(
+                    'Belum ada data shift pada filter ini.',
+                    style: TextStyle(color: _muted),
+                  ),
+                )
+              else
+                for (final shift in widget.report.shifts)
+                  _tableRow([
+                    shift.status == 'open'
+                        ? '${shift.cashier} (Open)'
+                        : shift.cashier,
+                    widget.formatCurrency(shift.openingCash),
+                    widget.formatCurrency(shift.cashAdded),
+                    widget.formatCurrency(shift.expectedCash),
+                    shift.physicalCash == null
+                        ? '—'
+                        : widget.formatCurrency(shift.physicalCash!),
+                    shift.difference == null
+                        ? '—'
+                        : widget.formatCurrency(shift.difference!),
+                  ]),
+            ],
           ),
-          const SizedBox(height: 10),
-          if (widget.report.shifts.any((shift) => shift.status == 'open'))
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Wrap(
+        ),
+      );
+
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (compact) ...[
+              dateField,
+              const SizedBox(height: 10),
+              cashierField,
+              const SizedBox(height: 10),
+              SizedBox(width: double.infinity, child: applyButton),
+            ] else
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(child: dateField),
+                  const SizedBox(width: 12),
+                  Expanded(child: cashierField),
+                  const SizedBox(width: 12),
+                  applyButton,
+                ],
+              ),
+            const SizedBox(height: 14),
+            if (compact)
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  for (final metric in metrics)
+                    SizedBox(
+                      width: (constraints.maxWidth - 54) / 2,
+                      child: metric,
+                    ),
+                ],
+              )
+            else
+              Row(
+                children: [
+                  for (var index = 0; index < metrics.length; index++) ...[
+                    if (index > 0) const SizedBox(width: 10),
+                    Expanded(child: metrics[index]),
+                  ],
+                ],
+              ),
+            const SizedBox(height: 16),
+            const Text(
+              'Rekap shift',
+              style: TextStyle(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 8),
+            table,
+            const SizedBox(height: 10),
+            if (widget.report.shifts.any((shift) => shift.status == 'open'))
+              Wrap(
                 spacing: 8,
+                runSpacing: 8,
                 children: [
                   for (final shift in widget.report.shifts.where(
-                    (s) => s.status == 'open',
+                    (shift) => shift.status == 'open',
                   ))
                     OutlinedButton.icon(
                       onPressed: widget.reportLoading
@@ -449,27 +517,28 @@ class _AdminPagesState extends State<AdminPages> {
                     ),
                 ],
               ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 9,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: widget.onViewTransactions,
+                  icon: const Icon(Icons.receipt_long_outlined),
+                  label: const Text('Lihat transaksi'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: widget.onExport,
+                  icon: const Icon(Icons.download_outlined),
+                  label: const Text('Ekspor'),
+                ),
+              ],
             ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 9,
-            children: [
-              OutlinedButton.icon(
-                onPressed: widget.onViewTransactions,
-                icon: const Icon(Icons.receipt_long_outlined),
-                label: const Text('Lihat transaksi'),
-              ),
-              OutlinedButton.icon(
-                onPressed: widget.onExport,
-                icon: const Icon(Icons.download_outlined),
-                label: const Text('Ekspor'),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
+          ],
+        ),
+      );
+    },
+  );
 
   Widget _menuManagement() => _MenuManagement(
     menus: widget.menus,
@@ -611,9 +680,43 @@ class _MenuManagementState extends State<_MenuManagement> {
   Future<void> _pickAndUploadImage() async {
     setState(() => uploadingImage = true);
     try {
-      final picked = await FilePicker.pickFile(type: FileType.image);
-      if (picked == null) return;
-      final bytes = await picked.readAsBytes();
+      final isMobile =
+          !kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.android ||
+              defaultTargetPlatform == TargetPlatform.iOS);
+      Uint8List bytes;
+      String fileName;
+      if (isMobile) {
+        final source = await showModalBottomSheet<ImageSource>(
+          context: context,
+          builder: (context) => SafeArea(
+            child: Wrap(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.photo_library_outlined),
+                  title: const Text('Pilih dari galeri'),
+                  onTap: () => Navigator.pop(context, ImageSource.gallery),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.camera_alt_outlined),
+                  title: const Text('Gunakan kamera'),
+                  onTap: () => Navigator.pop(context, ImageSource.camera),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (source == null) return;
+        final picked = await ImagePicker().pickImage(source: source);
+        if (picked == null) return;
+        bytes = await picked.readAsBytes();
+        fileName = picked.name;
+      } else {
+        final picked = await FilePicker.pickFile(type: FileType.image);
+        if (picked == null) return;
+        bytes = await picked.readAsBytes();
+        fileName = picked.name;
+      }
       if (bytes.lengthInBytes > 2 * 1024 * 1024) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -622,7 +725,7 @@ class _MenuManagementState extends State<_MenuManagement> {
         }
         return;
       }
-      final url = await widget.onUploadImage(bytes, picked.name);
+      final url = await widget.onUploadImage(bytes, fileName);
       if (url != null && mounted) {
         setState(() => imageUrl.text = url);
       }
@@ -882,6 +985,7 @@ class _MenuManagementState extends State<_MenuManagement> {
       TextField(
         controller: controller,
         keyboardType: number ? TextInputType.number : TextInputType.text,
+        inputFormatters: number ? [ThousandsSeparatorInputFormatter()] : null,
         decoration: InputDecoration(hintText: hint),
       ),
     ],
@@ -939,47 +1043,70 @@ class _CashierManagement extends StatelessWidget {
     padding: const EdgeInsets.all(18),
     child: LayoutBuilder(
       builder: (context, constraints) {
-        final formWidth = constraints.maxWidth < 720 ? 260.0 : 300.0;
+        final compact = constraints.maxWidth < 760;
+        final formWidth = compact ? constraints.maxWidth : 300.0;
+        final cashierList = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Daftar kasir',
+              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+            ),
+            const SizedBox(height: 14),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(
+                width: compact ? 600 : constraints.maxWidth - formWidth - 36,
+                child: Column(
+                  children: [
+                    _header(['Nama', 'Username', 'Status', 'Aksi']),
+                    if (cashiers.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text(
+                          'Belum ada akun kasir.',
+                          style: TextStyle(color: _muted),
+                        ),
+                      )
+                    else
+                      for (final cashier in cashiers)
+                        _cashierRow(context, cashier),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Kelola: ubah username, reset password, aktifkan / nonaktifkan',
+              style: TextStyle(fontSize: 12, color: _muted),
+            ),
+          ],
+        );
+        final registerForm = SizedBox(
+          width: formWidth,
+          child: _RegisterCashier(onRegister: onRegister),
+        );
+
+        if (compact) {
+          return SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                cashierList,
+                const SizedBox(height: 24),
+                const Divider(),
+                registerForm,
+              ],
+            ),
+          );
+        }
+
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Daftar kasir',
-                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
-                  ),
-                  const SizedBox(height: 14),
-                  _header(['Nama', 'Username', 'Status', 'Aksi']),
-                  Expanded(
-                    child: cashiers.isEmpty
-                        ? const Center(
-                            child: Text(
-                              'Belum ada akun kasir.',
-                              style: TextStyle(color: _muted),
-                            ),
-                          )
-                        : ListView(
-                            children: [
-                              for (final cashier in cashiers)
-                                _cashierRow(context, cashier),
-                            ],
-                          ),
-                  ),
-                  const Text(
-                    'Kelola: ubah username, reset password, aktifkan / nonaktifkan',
-                    style: TextStyle(fontSize: 12, color: _muted),
-                  ),
-                ],
-              ),
-            ),
+            Expanded(child: cashierList),
             const SizedBox(width: 18),
-            SizedBox(
-              width: formWidth,
-              child: _RegisterCashier(onRegister: onRegister),
-            ),
+            registerForm,
           ],
         );
       },

@@ -2,12 +2,20 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>POS Kasir menggunakan kamera untuk mengambil foto gambar menu.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>POS Kasir mengakses galeri untuk memilih gambar menu.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>POS Kasir menggunakan Bluetooth untuk menyambungkan printer struk.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>POS Kasir menggunakan Bluetooth untuk menyambungkan printer struk.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Pos Kasir Stevanfleming</string>
+	<string>NotaKu POS Kasir</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,7 +23,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>pos_kasir_stevanfleming</string>
+	<string>NotaKu POS Kasir</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
